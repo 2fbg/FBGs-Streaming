@@ -2,6 +2,17 @@
 
 Todas as alterações notáveis deste projeto serão documentadas neste arquivo.
 
+## [Não lançado] - ajustes derivados do diagnóstico da v3.0.5 (Android)
+
+Correções extraídas do bundle de diagnóstico `ses_aeb3a1f23a3e4196` (Xiaomi 22081212UG, Android 15, v3.0.5 / Code 306). O carimbo de versão e o `mk21.apk` continuam sendo gerados no release (`npm run bump` + build assinado).
+
+- **Player — começa pela fonte saudável:** `PlaybackSourceFallback` marca o host que falhou (10 min de janela) e o próximo play abre direto na fonte alternativa, em vez de repetir o host quebrado e gastar ~16 s até o fallback. Host já marcado espera 6 s de buffering (antes: 15 s fixos) antes de cair para a próxima fonte.
+- **Player — sem retry inútil:** erros que não mudam repetindo a mesma URL (`ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED`, codec/DRM, HTTP 4xx exceto 408/425/429) vão direto para o fallback e registram `player_retry_skipped` com o motivo. Retentativas de rede passam a ter backoff de 1,5 s/4 s.
+- **Player — rastreabilidade:** `player_first_frame` reaproveita o `correlationId` de abertura do mesmo item (antes `player_open` e `player_first_frame` saíam com IDs diferentes) e os eventos do player passam a ser atribuídos a `screen=player` (antes tudo saía como `screen=home`).
+- **Sync em segundo plano — falhas visíveis:** `background_task_end` passa a informar `failedCount`, `failureReasons` (timeout/dns/connect/io/empty_result), `budgetExhaustedCount` e `totalMs`; cada lista gera `playlist_sync_item` com duração e resultado. Um servidor travado não segura mais a fila (teto de 120 s por lista e orçamento total de 4 min), e cada execução usa timer/correlationId próprios — antes duas sincronizações consumiam a mesma chave e o evento final saía sem `correlationId`/`durationMs` (ex.: 260 s com `syncedCount: 0` e nenhum motivo).
+- **OTA:** timeouts explícitos no cliente do manifesto (conexão 10 s, leitura 20 s, chamada 25 s) no lugar de tentativas de 24–46 s travadas em DNS; cada verificação usa timer próprio (fim dos erros duplicados sem `correlationId`) e o erro agora é classificado (`failureKind`: dns/timeout/connect/io/policy).
+- **Diagnóstico:** o bundle passa a exportar apenas os eventos da sessão atual, com contagem de linhas de sessões anteriores omitidas (o pacote da 3.0.5 misturava eventos da 2.9.3 com o cabeçalho da 3.0.5) e sem contar a própria exportação em `exportedLines`.
+
 ## [3.0.1] - 2026-11-22
 
 Substitui a 2.10.1 (não publicada) sobre a 2.10.0 — Code 302, com atualização pela própria TV em Configurações → Atualização.

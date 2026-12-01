@@ -4842,11 +4842,19 @@ fun VideoPlayerUI(
         }
         list
     }
-    var activePlaybackUrl by remember(playlistItem) { mutableStateOf(playlistItem.url.trim()) }
-    var selectedSourceIndex by remember(playlistItem) { mutableIntStateOf(0) }
+    // Fonte inicial: a primeira sem falha recente (ver PlaybackSourceFallback). No diagnóstico da
+    // 3.0.5 o host primário falhava em toda abertura e o play gastava ~16 s até o fallback.
+    val initialSourceIndex = remember(playlistItem, directSourceUrls) {
+        PlaybackSourceFallback.preferredStartIndex(directSourceUrls)
+    }
+    var activePlaybackUrl by remember(playlistItem) {
+        mutableStateOf(directSourceUrls.getOrElse(initialSourceIndex) { playlistItem.url.trim() })
+    }
+    var selectedSourceIndex by remember(playlistItem) { mutableIntStateOf(initialSourceIndex) }
     var sourceSwitchTrigger by remember(playlistItem) { mutableIntStateOf(0) }
     var isResolvingSource by remember { mutableStateOf(false) }
-    var attemptedSourceIndexes by remember(playlistItem) { mutableStateOf(setOf(0)) }
+    var attemptedSourceIndexes by remember(playlistItem) { mutableStateOf(setOf(initialSourceIndex)) }
+    var playerOpenCorrelationId by remember(playlistItem) { mutableStateOf<String?>(null) }
     var requestedResumePositionMs by remember(playlistItem) { mutableLongStateOf(C.TIME_UNSET) }
 
     var overlayDismissJob by remember { mutableStateOf<Job?>(null) }
@@ -5120,10 +5128,12 @@ fun VideoPlayerUI(
 
     LaunchedEffect(playlistItem) {
         retryCount = 0
-        selectedSourceIndex = 0
-        attemptedSourceIndexes = setOf(0)
+        val startIndex = PlaybackSourceFallback.preferredStartIndex(directSourceUrls)
+        selectedSourceIndex = startIndex
+        attemptedSourceIndexes = setOf(startIndex)
         sourceSwitchTrigger = 0
-        activePlaybackUrl = playlistItem.url.trim()
+        activePlaybackUrl = directSourceUrls.getOrElse(startIndex) { playlistItem.url.trim() }
+        playerOpenCorrelationId = null
         externalSubtitleRawVtt = null
         externalSubtitleLabel = ""
         activeExternalSubtitleUri = null
@@ -5193,8 +5203,9 @@ fun VideoPlayerUI(
             lastPlayerSwitchMonoRef[0] = nowMono
 
             if (retryCount > 0) {
-                Log.d("PlayerScreen", "Auto-reconnecting stream: attempt $retryCount/2 in 2s...")
-                kotlinx.coroutines.delay(2000L)
+                val backoffMs = if (retryCount <= 1) 1500L else 4000L
+                Log.d("PlayerScreen", "Auto-reconnecting stream: attempt $retryCount/2 in ${backoffMs}ms...")
+                kotlinx.coroutines.delay(backoffMs)
             } else if (isBurstZap) {
                 // Debounce curto em rajada de zapping: mantém o HUD instantâneo e evita conexões HTTP intermediárias (HTTP 429/403)
                 com.example.utils.ObservabilityLogger.logEvent(
@@ -5214,7 +5225,12 @@ fun VideoPlayerUI(
                 // Ignore player transient reset errors
             }
             if (!com.example.utils.ObservabilityLogger.hasActiveTimer("player_ttff")) {
-                com.example.utils.ObservabilityLogger.startTimer("player_ttff")
+                // Mantém o correlationId de abertura entre retries/trocas de fonte do mesmo item,
+                // para que player_open -> player_first_frame fechem a mesma jornada no log.
+                playerOpenCorrelationId = com.example.utils.ObservabilityLogger.startTimer(
+                    "player_ttff",
+                    playerOpenCorrelationId
+                )
             }
             val item = createMediaItem(url, activeExternalSubtitleUri)
             val resumePositionMs = requestedResumePositionMs
@@ -5247,16 +5263,20 @@ fun VideoPlayerUI(
     // Keep the existing cross-server watchdog while also trying playlist URLs first.
     LaunchedEffect(selectedSourceIndex, isBuffering, sourceSwitchTrigger) {
         if (isBuffering && !isResolvingSource && availableSources.size > 1) {
-            delay(15000L)
+            // Host que já falhou nesta sessão espera menos antes do fallback (6 s em vez de 15 s).
+            val timeoutMs = PlaybackSourceFallback.bufferingTimeoutMs(activePlaybackUrl)
+            delay(timeoutMs)
             if (isBuffering && !isResolvingSource) {
-                Log.d("PlayerScreen", "Playback source timed out; trying the next untried source.")
+                Log.d("PlayerScreen", "Playback source timed out after ${timeoutMs}ms; trying the next untried source.")
+                PlaybackSourceFallback.markFailure(activePlaybackUrl)
                 if (tryNextUntriedSource()) {
                     com.example.utils.ObservabilityLogger.logEvent(
                         event = "player_fallback_source",
                         phase = "player",
                         severity = com.example.utils.ObservabilityLogger.Severity.WARN,
                         meta = mapOf(
-                            "reason" to "buffering_timeout_15s",
+                            "reason" to "buffering_timeout_${timeoutMs / 1000}s",
+                            "timeoutMs" to timeoutMs,
                             "sourceIndex" to selectedSourceIndex,
                             "host" to com.example.utils.LogSanitizer.extractSafeHost(activePlaybackUrl)
                         )
@@ -5271,6 +5291,15 @@ fun VideoPlayerUI(
                     latestStopPlayer()
                 }
             }
+        }
+    }
+
+    // Atribuição de tela: no diagnóstico da 3.0.5 todos os eventos do player saíam como
+    // screen=home, o que impedia separar falhas de reprodução das da tela inicial.
+    DisposableEffect(Unit) {
+        com.example.utils.ObservabilityLogger.setScreen("player")
+        onDispose {
+            com.example.utils.ObservabilityLogger.setScreen("home")
         }
     }
 
@@ -5319,6 +5348,7 @@ fun VideoPlayerUI(
             override fun onRenderedFirstFrame() {
                 val activeItem = currentPlaylistItemState.value
                 val safeHost = com.example.utils.LogSanitizer.extractSafeHost(currentPlaybackUrlState.value)
+                PlaybackSourceFallback.markSuccess(currentPlaybackUrlState.value)
                 val baseMeta = mapOf(
                     "contentType" to activeItem.contentType,
                     "host" to safeHost,
@@ -5343,6 +5373,7 @@ fun VideoPlayerUI(
                     com.example.utils.ObservabilityLogger.logEvent(
                         event = "player_first_frame",
                         phase = "player",
+                        correlationId = playerOpenCorrelationId,
                         meta = baseMeta
                     )
                 }
@@ -5411,7 +5442,11 @@ fun VideoPlayerUI(
                         put("host", safeHost)
                     }
                 )
-                if (latestRetryCount < 2) {
+                PlaybackSourceFallback.markFailure(currentPlaybackUrlState.value)
+                // Contêiner/codec incompatível e 4xx não mudam com nova tentativa no mesmo endereço:
+                // no diagnóstico cada fonte ainda gastava 3 tentativas (~9 s) antes do fallback.
+                val retryable = PlaybackSourceFallback.isRetryable(error.errorCodeName, httpStatus)
+                if (retryable && latestRetryCount < 2) {
                     val nextAttempt = latestRetryCount + 1
                     com.example.utils.ObservabilityLogger.logEvent(
                         event = "player_retry",
@@ -5422,6 +5457,20 @@ fun VideoPlayerUI(
                     latestUpdateRetryCount(nextAttempt)
                     Log.d("PlayerScreen", "Encountered player error on source $selectedSourceIndex, attempting auto-retry $nextAttempt/2: ${error.message}")
                 } else {
+                    if (!retryable) {
+                        com.example.utils.ObservabilityLogger.logEvent(
+                            event = "player_retry_skipped",
+                            phase = "player",
+                            severity = com.example.utils.ObservabilityLogger.Severity.WARN,
+                            meta = buildMap {
+                                put("reason", "non_retryable_error")
+                                put("errorCodeName", error.errorCodeName)
+                                if (httpStatus != null) put("httpStatus", httpStatus)
+                                put("sourceIndex", currentSourceIndexState.value)
+                                put("host", safeHost)
+                            }
+                        )
+                    }
                     val detail = error.errorCodeName.replace("ERROR_CODE_", "").replace("_", " ").lowercase()
                     coroutineScope.launch {
                         if (latestTryNextUntriedSource()) {

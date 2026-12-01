@@ -20,6 +20,8 @@ import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.security.MessageDigest
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 
 data class UpdateInfo(
     val versionCode: Int,
@@ -58,6 +60,8 @@ class Mk21UpdateManager(
     companion object {
         private const val TAG = "Mk21UpdateManager"
         private const val MAX_REDIRECTS = 5
+        // Sequência para timer/correlationId por verificação (evita colisão de eventos simultâneos).
+        private val manifestAttemptSeq = AtomicInteger(0)
         const val DEFAULT_MIN_APK_SIZE_BYTES = 1_000_000L
         const val DEFAULT_VERSION_JSON_URL =
             "https://raw.githubusercontent.com/2fbg/FBGs-Streaming/main/version.json"
@@ -104,7 +108,10 @@ class Mk21UpdateManager(
             return@withContext UpdateCheckOutcome.Failure("URL do manifesto OTA fora da política HTTPS confiável.")
         }
 
-        val cid = ObservabilityLogger.startTimer("ota_manifest")
+        // Chave única por verificação: com a chave fixa "ota_manifest", duas verificações
+        // simultâneas consumiam o mesmo timer e o segundo erro saía sem correlationId/duração.
+        val manifestTimerKey = "ota_manifest_${manifestAttemptSeq.incrementAndGet()}"
+        val cid = ObservabilityLogger.startTimer(manifestTimerKey)
         ObservabilityLogger.logEvent(
             event = "ota_manifest_request",
             phase = "ota",
@@ -116,11 +123,15 @@ class Mk21UpdateManager(
             executeWithValidatedRedirects(versionJsonUrl).use { response ->
                 if (!response.isSuccessful) {
                     ObservabilityLogger.endTimer(
-                        key = "ota_manifest",
+                        key = manifestTimerKey,
                         event = "ota_manifest_error",
                         phase = "ota",
                         severity = ObservabilityLogger.Severity.WARN,
-                        meta = mapOf("status" to response.code, "host" to LogSanitizer.extractSafeHost(versionJsonUrl))
+                        meta = mapOf(
+                            "status" to response.code,
+                            "failureKind" to "http",
+                            "host" to LogSanitizer.extractSafeHost(versionJsonUrl)
+                        )
                     )
                     return@withContext UpdateCheckOutcome.Failure("Servidor de atualização respondeu HTTP ${response.code}.")
                 }
@@ -130,7 +141,7 @@ class Mk21UpdateManager(
                 val remoteVersionCode = json.optInt("versionCode", currentVersionCode)
                 val versionName = json.optString("versionName", json.optString("version", "")).trim()
                 ObservabilityLogger.endTimer(
-                    key = "ota_manifest",
+                    key = manifestTimerKey,
                     event = "ota_manifest_received",
                     phase = "ota",
                     meta = mapOf(
@@ -206,12 +217,23 @@ class Mk21UpdateManager(
             }
         } catch (e: Exception) {
             Log.e(TAG, "Erro ao verificar atualizações OTA", e)
+            // Classifica o motivo: o diagnóstico da 3.0.5 só registrava "Unable to resolve host"/
+            // "timeout" em texto livre, sem distinguir DNS, conexão lenta ou TLS.
+            val failureKind = when (e) {
+                is java.net.UnknownHostException -> "dns"
+                is java.net.SocketTimeoutException -> "timeout"
+                is java.net.ConnectException -> "connect"
+                is java.io.IOException -> "io"
+                is SecurityException -> "policy"
+                else -> "unexpected"
+            }
             ObservabilityLogger.endTimer(
-                key = "ota_manifest",
+                key = manifestTimerKey,
                 event = "ota_manifest_error",
                 phase = "ota",
                 severity = ObservabilityLogger.Severity.ERROR,
-                message = e.message
+                message = e.message,
+                meta = mapOf("failureKind" to failureKind, "retryable" to (failureKind != "policy"))
             )
             UpdateCheckOutcome.Failure(e.message ?: "rede indisponível")
         }
@@ -484,6 +506,11 @@ class Mk21UpdateManager(
         val strictClient = httpClient.newBuilder()
             .followRedirects(false)
             .followSslRedirects(false)
+            // Timeouts explícitos: no diagnóstico houve tentativas de manifesto levando 24–46 s
+            // (resolução DNS travada) antes de reportar erro.
+            .connectTimeout(10, TimeUnit.SECONDS)
+            .readTimeout(20, TimeUnit.SECONDS)
+            .callTimeout(25, TimeUnit.SECONDS)
             .build()
 
         var currentUrl = initialUrl

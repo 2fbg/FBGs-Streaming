@@ -291,7 +291,10 @@ object ObservabilityLogger {
 
     fun getBufferedCount(): Int = synchronized(ringLock) { memoryRing.size }
 
-    fun exportJsonl(context: Context): String {
+    private val currentSessionToken: String
+        get() = "\"sessionId\":\"$sessionId\""
+
+    private fun collectJsonlLines(context: Context): LinkedHashSet<String> {
         if (appContext == null) appContext = context.applicationContext ?: context
         flushNow()
         val lines = LinkedHashSet<String>()
@@ -309,10 +312,20 @@ object ObservabilityLogger {
         synchronized(ringLock) {
             memoryRing.forEach { lines.add(LogSanitizer.sanitizeText(it)) }
         }
+        return lines
+    }
+
+    fun exportJsonl(context: Context): String {
+        val lines = collectJsonlLines(context)
+        // A coleta acontece ANTES de logar a exportação: assim o evento não conta a si mesmo e
+        // exportedLines deixa de crescer a cada exportação (69 -> 70 -> 72 no diagnóstico).
         logEvent(
             event = "diagnostics_exported",
             phase = "diagnostics",
-            meta = mapOf("exportedLines" to lines.size),
+            meta = mapOf(
+                "exportedLines" to lines.size,
+                "sessionLines" to lines.count { it.contains(currentSessionToken) }
+            ),
             force = true
         )
         return lines.joinToString("\n")
@@ -336,17 +349,36 @@ object ObservabilityLogger {
         } else {
             liveLevel.name
         }
+        // O bundle pertence a UMA sessão: o arquivo em disco acumula execuções antigas (o pacote
+        // recebido na 3.0.5 misturava eventos da 2.9.3 com o cabeçalho da 3.0.5).
+        val allLines = collectJsonlLines(context)
+        val sessionLines = allLines.filter { it.contains(currentSessionToken) }
+        val previousSessionLines = allLines.size - sessionLines.size
         val content = buildString {
             appendLine("=== MK21 ANDROID DIAGNOSTIC BUNDLE (REDACTED) ===")
             appendLine("Sessão: $sessionId | Nível: $levelLabel")
             appendLine(CrashLogger.getSystemDiagnosticInfo(context))
+            appendLine(
+                "Eventos desta sessão: ${sessionLines.size}" +
+                    if (previousSessionLines > 0) " (+$previousSessionLines de sessões anteriores omitidos)" else ""
+            )
             appendLine("=== EVENTOS ESTRUTURADOS (JSONL) ===")
-            val jsonl = exportJsonl(context)
-            appendLine(if (jsonl.isBlank()) "(nenhum evento registrado)" else jsonl)
+            appendLine(if (sessionLines.isEmpty()) "(nenhum evento registrado)" else sessionLines.joinToString("\n"))
             appendLine()
             appendLine("=== ÚLTIMO RELATÓRIO DE FALHA ===")
             appendLine(LogSanitizer.sanitizeText(crashLog ?: "Nenhum relatório de falha capturado."))
         }
+        logEvent(
+            event = "diagnostics_exported",
+            phase = "diagnostics",
+            meta = mapOf(
+                "exportedLines" to sessionLines.size,
+                "sessionLines" to sessionLines.size,
+                "omittedPreviousSessionLines" to previousSessionLines,
+                "format" to "bundle"
+            ),
+            force = true
+        )
         return LogSanitizer.sanitizeText(content)
     }
 

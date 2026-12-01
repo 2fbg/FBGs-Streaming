@@ -814,6 +814,15 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         }
         .build()
 
+    // Cliente do sync silencioso: teto total por lista. Sem callTimeout, um servidor travado
+    // segurava a sincronização por 260 s (diagnóstico da 3.0.5) e nenhum timeout do coroutine
+    // era observado, porque a chamada bloqueante do OkHttp não é cancelável.
+    private val playlistSyncClient by lazy {
+        okHttpClient.newBuilder()
+            .callTimeout(120, TimeUnit.SECONDS)
+            .build()
+    }
+
     fun mergeWithDefaults(incoming: List<ServerProfile>): List<ServerProfile> {
         val merged = mutableListOf<ServerProfile>()
         merged.addAll(staticDefaultServers)
@@ -1255,16 +1264,24 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     fun syncAllConfiguredPlaylistsInBackground() {
         if (!preferencesService.syncAllListsBackground) return
         viewModelScope.launch(Dispatchers.IO) {
-            val taskCid = com.example.utils.ObservabilityLogger.startTimer("bg_sync_all")
+            // Chave única por execução: a chave fixa "bg_sync_all" fazia duas sincronizações
+            // consumirem o mesmo timer (evento final sem correlationId/duração).
+            val runId = System.nanoTime()
+            val syncTimerKey = "bg_sync_all_$runId"
+            val runStartedMono = android.os.SystemClock.elapsedRealtime()
+            val taskCid = com.example.utils.ObservabilityLogger.startTimer(syncTimerKey)
             com.example.utils.ObservabilityLogger.logEvent(
                 event = "background_task_start",
                 phase = "background",
                 correlationId = taskCid,
-                meta = mapOf("task" to "sync_all_playlists")
+                meta = mapOf("task" to "sync_all_playlists", "runId" to runId.toString())
             )
             var syncedCount = 0
             var candidateCount = 0
             var skippedFreshCount = 0
+            var failedCount = 0
+            var budgetExhaustedCount = 0
+            val failureReasons = mutableListOf<String>()
             try {
                 val configuredLists = mutableListOf<String>()
                 val active = _activePlaylistName.value
@@ -1289,27 +1306,89 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 candidateCount = configuredLists.size
                 for (listName in configuredLists) {
                     val lastUpdate = preferencesService.getLastPlaylistUpdateTimestamp(listName)
-                    if (shouldSyncBasedOnFrequency(lastUpdate)) {
-                        Log.d("MK21_VM", "Starting background pre-sync of playlist: $listName")
-                        if (downloadAndParsePlaylistSilently(listName)) syncedCount++
-                        // Gentle 3s pause between servers to safeguard network and CPU
-                        delay(3000L)
-                    } else {
+                    if (!shouldSyncBasedOnFrequency(lastUpdate)) {
                         skippedFreshCount++
+                        continue
                     }
+                    // Orçamento total + timeout por lista: no diagnóstico uma sincronização ficou
+                    // 260 s em andamento, terminou com syncedCount 0 e nenhum motivo registrado.
+                    if (android.os.SystemClock.elapsedRealtime() - runStartedMono > 4L * 60L * 1000L) {
+                        budgetExhaustedCount++
+                        continue
+                    }
+                    val perListTimeoutMs = 120_000L
+                    val startedAt = android.os.SystemClock.elapsedRealtime()
+                    var itemReason: String? = null
+                    val synced = try {
+                        val result = withTimeoutOrNull(perListTimeoutMs) {
+                            downloadAndParsePlaylistSilently(listName)
+                        }
+                        if (result == null) {
+                            itemReason = "timeout_${perListTimeoutMs / 1000}s"
+                            false
+                        } else if (result) {
+                            true
+                        } else {
+                            itemReason = "empty_result"
+                            false
+                        }
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (e: Exception) {
+                        itemReason = when (e) {
+                            is java.net.UnknownHostException -> "dns"
+                            is java.net.SocketTimeoutException -> "timeout"
+                            is java.net.ConnectException -> "connect"
+                            is java.io.IOException -> "io"
+                            else -> "error"
+                        }
+                        false
+                    }
+                    val elapsedMs = android.os.SystemClock.elapsedRealtime() - startedAt
+                    if (synced) {
+                        syncedCount++
+                        com.example.utils.ObservabilityLogger.logEvent(
+                            event = "playlist_sync_item",
+                            phase = "background",
+                            severity = com.example.utils.ObservabilityLogger.Severity.DEBUG,
+                            correlationId = taskCid,
+                            durationMs = elapsedMs,
+                            meta = mapOf("runId" to runId.toString(), "result" to "synced"),
+                            minLevel = com.example.utils.ObservabilityLogger.Level.DIAGNOSTICO
+                        )
+                    } else {
+                        failedCount++
+                        val reason = itemReason ?: "unknown"
+                        failureReasons.add(reason)
+                        com.example.utils.ObservabilityLogger.logEvent(
+                            event = "playlist_sync_item",
+                            phase = "background",
+                            severity = com.example.utils.ObservabilityLogger.Severity.WARN,
+                            correlationId = taskCid,
+                            durationMs = elapsedMs,
+                            meta = mapOf("runId" to runId.toString(), "result" to "failed", "reason" to reason)
+                        )
+                    }
+                    // Gentle 3s pause between servers to safeguard network and CPU
+                    delay(3000L)
                 }
             } catch (e: Exception) {
                 Log.e("MK21_VM", "Error preloading background playlists", e)
             } finally {
                 com.example.utils.ObservabilityLogger.endTimer(
-                    key = "bg_sync_all",
+                    key = syncTimerKey,
                     event = "background_task_end",
                     phase = "background",
                     meta = mapOf(
                         "task" to "sync_all_playlists",
+                        "runId" to runId.toString(),
                         "candidateCount" to candidateCount,
                         "syncedCount" to syncedCount,
-                        "skippedFreshCount" to skippedFreshCount
+                        "skippedFreshCount" to skippedFreshCount,
+                        "failedCount" to failedCount,
+                        "budgetExhaustedCount" to budgetExhaustedCount,
+                        "failureReasons" to failureReasons.joinToString(",").take(200),
+                        "totalMs" to (android.os.SystemClock.elapsedRealtime() - runStartedMono)
                     )
                 )
             }
@@ -2115,7 +2194,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             if (xtreamCreds != null) {
                 val xtreamResult = try {
                     com.example.data.parser.XtreamCatalogClient.fetchCatalog(
-                        client = okHttpClient,
+                        client = playlistSyncClient,
                         baseUrl = xtreamCreds.first,
                         username = xtreamCreds.second,
                         password = xtreamCreds.third,
@@ -2143,7 +2222,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             for (url in candidateUrls) {
                 try {
                     val request = Request.Builder().url(url).build()
-                    val res = okHttpClient.newCall(request).execute()
+                    val res = playlistSyncClient.newCall(request).execute()
                     if (res.isSuccessful) {
                         response = res
                         break
