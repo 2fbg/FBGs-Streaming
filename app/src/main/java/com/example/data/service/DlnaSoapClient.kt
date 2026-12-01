@@ -4,13 +4,16 @@ import android.util.Log
 import com.example.utils.LogSanitizer
 import com.example.utils.ObservabilityLogger
 import java.net.HttpURLConnection
+import java.net.SocketTimeoutException
 import java.net.URL
 import java.util.Locale
 
 data class DlnaCastResult(
     val success: Boolean,
     val message: String? = null,
-    val httpCode: Int = 0
+    val httpCode: Int = 0,
+    /** A TV aceitou o comando mas não respondeu a tempo (LG webOS costuma não fechar o Play). */
+    val timedOut: Boolean = false
 )
 
 class DlnaSoapClient {
@@ -18,6 +21,12 @@ class DlnaSoapClient {
         private const val TAG = "DlnaSoapClient"
         private const val AV_TRANSPORT_NS = "urn:schemas-upnp-org:service:AVTransport:1"
         private const val RENDERING_CONTROL_NS = "urn:schemas-upnp-org:service:RenderingControl:1"
+
+        /** tentativas de SetAVTransportURI quando a TV responde 701/714 (transição ainda em curso) */
+        private const val SET_URI_MAX_ATTEMPTS = 3
+                
+        /** Play em TVs LG pode não fechar a resposta: timeout curto evita 5s de espera na UI. */
+        private const val PLAY_READ_TIMEOUT_MS = 2500
 
         data class MediaProfile(
             val mimeType: String,
@@ -166,19 +175,41 @@ class DlnaSoapClient {
                 } catch (_: InterruptedException) {
                 }
 
-                // 2. SetAVTransportURI com DIDL-Lite XML-escaped (compatível com Tizen e webOS)
+                // 2. SetAVTransportURI com DIDL-Lite XML-escaped (compatível com Tizen e webOS).
+                // 701 "Transition not available" acontece quando a TV ainda está saindo do vídeo anterior:
+                // nesse caso Stop + espera + nova tentativa resolve (antes o usuário precisava tocar de novo).
                 val didl = buildDidlLiteXml(streamUrl, title, contentType)
-                val setUriEnvelope = buildSetAvTransportUriEnvelope(streamUrl, didl)
-                var setRes = sendSoapAction(controlUrl, "$AV_TRANSPORT_NS#SetAVTransportURI", setUriEnvelope)
-                logCastStep(castCorrelationId, "set_av_transport", setRes)
+                var setRes = DlnaCastResult(false, null, 0)
+                for (attempt in 1..SET_URI_MAX_ATTEMPTS) {
+                    if (attempt > 1) {
+                        sendSoapAction(controlUrl, "$AV_TRANSPORT_NS#Stop", buildStopEnvelope())
+                        try {
+                            Thread.sleep(600L * attempt)
+                        } catch (_: InterruptedException) {
+                        }
+                    }
 
-                // 3. Fallback: muitas TVs LG webOS / Samsung mais antigas rejeitam DIDL-Lite específico (714/500)
-                // mas reproduzem perfeitamente quando CurrentURIMetaData é vazio.
-                if (!setRes.success && setRes.httpCode in 400..599) {
-                    Log.w(TAG, "SetAVTransportURI with DIDL failed (${setRes.httpCode}), retrying with empty metadata")
-                    val minimalEnvelope = buildSetAvTransportUriEnvelope(streamUrl, null)
-                    setRes = sendSoapAction(controlUrl, "$AV_TRANSPORT_NS#SetAVTransportURI", minimalEnvelope)
-                    logCastStep(castCorrelationId, "set_av_transport_minimal_metadata", setRes)
+                    val suffix = if (attempt == 1) "" else "_r$attempt"
+                    setRes = sendSoapAction(
+                        controlUrl,
+                        "$AV_TRANSPORT_NS#SetAVTransportURI",
+                        buildSetAvTransportUriEnvelope(streamUrl, didl)
+                    )
+                    logCastStep(castCorrelationId, "set_av_transport$suffix", setRes)
+
+                    // 3. Fallback: muitas TVs LG webOS / Samsung mais antigas rejeitam DIDL-Lite específico (714/500)
+                    // mas reproduzem perfeitamente quando CurrentURIMetaData é vazio.
+                    if (!setRes.success && setRes.httpCode in 400..599) {
+                        Log.w(TAG, "SetAVTransportURI with DIDL failed (${setRes.httpCode}), retrying with empty metadata")
+                        setRes = sendSoapAction(
+                            controlUrl,
+                            "$AV_TRANSPORT_NS#SetAVTransportURI",
+                            buildSetAvTransportUriEnvelope(streamUrl, null)
+                        )
+                        logCastStep(castCorrelationId, "set_av_transport_minimal_metadata$suffix", setRes)
+                    }
+
+                    if (setRes.success || !isTransitionUnavailable(setRes)) break
                 }
 
                 if (!setRes.success) {
@@ -202,26 +233,43 @@ class DlnaSoapClient {
                 } catch (_: InterruptedException) {
                 }
 
-                // 5. Envia Play (com 1 retry caso a TV ainda esteja em TRANSITIONING / erro 701)
-                var playRes = sendSoapAction(controlUrl, "$AV_TRANSPORT_NS#Play", buildPlayEnvelope())
+                // 5. Envia Play (com 1 retry caso a TV ainda esteja em TRANSITIONING / erro 701).
+                // webOS frequentemente não responde ao Play porque já começou a puxar o stream — nesse
+                // caso seguimos como sucesso "pendente" e quem decides é a verificação de fetch no celular.
+                var playRes = sendSoapAction(
+                    controlUrl,
+                    "$AV_TRANSPORT_NS#Play",
+                    buildPlayEnvelope(),
+                    readTimeoutMs = PLAY_READ_TIMEOUT_MS
+                )
                 logCastStep(castCorrelationId, "play", playRes)
-                if (!playRes.success && playRes.httpCode in 400..599) {
+                if (!playRes.success && !playRes.timedOut && playRes.httpCode in 400..599) {
                     try {
                         Thread.sleep(600)
                     } catch (_: InterruptedException) {
                     }
-                    playRes = sendSoapAction(controlUrl, "$AV_TRANSPORT_NS#Play", buildPlayEnvelope())
+                    playRes = sendSoapAction(
+                        controlUrl,
+                        "$AV_TRANSPORT_NS#Play",
+                        buildPlayEnvelope(),
+                        readTimeoutMs = PLAY_READ_TIMEOUT_MS
+                    )
+                    logCastStep(castCorrelationId, "play_retry", playRes)
                 }
 
-                if (playRes.success) {
-                    Log.d(TAG, "Cast commands succeeded on DLNA target: $controlUrl")
+                if (playRes.success || playRes.timedOut) {
+                    Log.d(TAG, "Cast commands accepted on DLNA target: $controlUrl (timedOut=${playRes.timedOut})")
                     ObservabilityLogger.endTimer(
                         key = "dlna_cast",
                         event = "dlna_cast_end",
                         phase = "cast",
-                        meta = mapOf("ok" to true, "stage" to "play", "httpCode" to playRes.httpCode)
+                        meta = mapOf(
+                            "ok" to true,
+                            "stage" to if (playRes.timedOut) "play_timeout" else "play",
+                            "httpCode" to playRes.httpCode
+                        )
                     )
-                    onResult?.invoke(DlnaCastResult(true, null, playRes.httpCode))
+                    onResult?.invoke(DlnaCastResult(true, null, playRes.httpCode, playRes.timedOut))
                 } else {
                     val reason = playRes.message ?: "A TV aceitou o link mas falhou ao iniciar a reprodução (HTTP ${playRes.httpCode})."
                     Log.w(TAG, "DLNA Play failed on $controlUrl: $reason")
@@ -233,7 +281,7 @@ class DlnaSoapClient {
                         message = reason,
                         meta = mapOf("ok" to false, "stage" to "play", "httpCode" to playRes.httpCode)
                     )
-                    onResult?.invoke(DlnaCastResult(false, reason, playRes.httpCode))
+                    onResult?.invoke(DlnaCastResult(false, reason, playRes.httpCode, playRes.timedOut))
                 }
             } catch (e: Exception) {
                 Log.e(TAG, "DLNA Cast sequence failed", e)
@@ -359,14 +407,26 @@ class DlnaSoapClient {
         </s:Envelope>
     """.trimIndent()
 
-    fun sendSoapAction(controlUrl: String, soapAction: String, xmlPayload: String): DlnaCastResult {
+    /** 701 (Transition not available) e 714 acontecem quando a TV ainda está fechando o vídeo anterior. */
+    private fun isTransitionUnavailable(result: DlnaCastResult): Boolean {
+        if (result.httpCode !in 400..599) return false
+        val msg = result.message.orEmpty()
+        return msg.contains("701") || msg.contains("714") || msg.contains("Transition", ignoreCase = true)
+    }
+
+    fun sendSoapAction(
+        controlUrl: String,
+        soapAction: String,
+        xmlPayload: String,
+        readTimeoutMs: Int = 4500
+    ): DlnaCastResult {
         var conn: HttpURLConnection? = null
         return try {
             val url = URL(controlUrl)
             conn = (url.openConnection() as HttpURLConnection).apply {
                 requestMethod = "POST"
                 connectTimeout = 3500
-                readTimeout = 4500
+                readTimeout = readTimeoutMs
                 doOutput = true
                 setRequestProperty("Content-Type", "text/xml; charset=\"utf-8\"")
                 setRequestProperty("SOAPACTION", "\"$soapAction\"")
@@ -401,6 +461,15 @@ class DlnaSoapClient {
                 Log.w(TAG, "UPnP SOAP failure ($code) action=$soapAction body=$errBody")
                 DlnaCastResult(false, friendly, code)
             }
+        } catch (e: SocketTimeoutException) {
+            // Sem resposta do renderizador: não é recusa, é silêncio (webOS ao iniciar o stream).
+            Log.w(TAG, "SOAP timeout waiting TV response action=$soapAction")
+            DlnaCastResult(
+                success = false,
+                message = "A TV não respondeu a tempo (${readTimeoutMs}ms).",
+                httpCode = 0,
+                timedOut = true
+            )
         } catch (e: Exception) {
             Log.e(TAG, "SOAP HTTP POST failed to $controlUrl: ${e.message}")
             DlnaCastResult(false, "Não foi possível comunicar com a TV (${e.javaClass.simpleName}).", 0)

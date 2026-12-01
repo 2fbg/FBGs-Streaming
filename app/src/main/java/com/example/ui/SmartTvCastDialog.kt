@@ -180,8 +180,15 @@ fun SmartTvCastDialog(
                 // A TV aceitar o comando SOAP não prova que o cast funciona: só existe transmissão se
                 // ela buscar o vídeo aqui no celular. O modo direto não passa pelo servidor local,
                 // então apenas o proxy é verificável.
-                val tvFetched = if (result.success && preferProxy) {
-                    awaitTvStreamFetch(device.ipAddress, requestsBefore)
+                val tvFetched = if (preferProxy) {
+                    // Mesmo que o SOAP tenha ficado sem resposta depois do SetAVTransportURI (Play no
+                    // webOS), a TV pode já estar puxando o vídeo: o fetch no servidor é a prova real.
+                    // Recusa explícita não merece a espera longa.
+                    awaitTvStreamFetch(
+                        tvIp = device.ipAddress,
+                        requestsBefore = requestsBefore,
+                        timeoutMs = if (result.success || result.timedOut) 10_000L else 4_000L
+                    )
                 } else {
                     result.success
                 }
@@ -224,9 +231,10 @@ fun SmartTvCastDialog(
                                 "anyRequest" to LocalCastServer.httpServer.streamRequestTotal()
                             )
                         )
-                        if (autoFallback) {
+                        if (autoFallback && !result.timedOut) {
                             // Muitas TVs abrem o link direto e engasgam no proxy local: tenta o outro
-                            // modo antes de acusar erro para o usuário.
+                            // modo antes de acusar erro para o usuário. Timeout do Play fica de fora:
+                            // ali a TV só demorou a confirmar, tentar de novo costuma piorar (erro 701).
                             sendMediaToDevice(device, preferProxy = false, autoFallback = false)
                         } else {
                             lastFailedDevice = device
@@ -234,6 +242,11 @@ fun SmartTvCastDialog(
                                 "celular (porta ${LocalCastServer.serverPort}). Isso costuma ser isolamento " +
                                 "de clientes (AP isolation) no roteador ou firewall bloqueando a rede local."
                         }
+                    } else if (result.timedOut) {
+                        lastFailedDevice = device
+                        castErrorMessage = "A TV aceitou o vídeo mas não respondeu ao comando de play " +
+                            "(ela fica lenta para responder quando já está carregando). Toque em CONECTAR " +
+                            "novamente; se a imagem não aparecer, use a aba ESPELHAR VIA WEB."
                     } else {
                         lastFailedDevice = device
                         castErrorMessage = result.message

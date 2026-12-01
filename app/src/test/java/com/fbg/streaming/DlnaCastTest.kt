@@ -16,9 +16,16 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import java.io.BufferedReader
+import java.io.Closeable
+import java.io.InputStream
 import java.io.InputStreamReader
+import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34])
@@ -114,6 +121,187 @@ class DlnaCastTest {
         val vod = DlnaSoapClient.detectMediaProfile("http://192.168.3.141:8585/stream.mp4?t=tok", "MOVIE")
         assertEquals("video/mp4", vod.mimeType)
         assertEquals("object.item.videoItem.movie", vod.upnpClass)
+    }
+
+    @Test
+    fun `cast succeeds when the TV already fetched the stream but never answers Play`() {
+        // Caso real do diagnóstico v3.0.8 (LG webOS 192.168.3.18): SetAVTransportURI 200, a TV começa
+        // a puxar /stream.ts e o Play SOAP nunca responde. Isso era tratado como falha.
+        FakeRenderer { action, _ ->
+            if (action == "Play") FakeReply.Hang else FakeReply.Ok
+        }.use { renderer ->
+            val result = castBlocking(renderer.controlUrl, "http://192.168.3.169:8585/stream.ts?t=tok")
+            assertTrue("Play sem resposta deve ser aceito como sucesso pendente", result.success)
+            assertTrue(result.timedOut)
+        }
+    }
+
+    @Test
+    fun `cast retries SetAVTransportURI when the TV answers UPnP 701`() {
+        val setCalls = java.util.concurrent.atomic.AtomicInteger(0)
+        FakeRenderer { action, _ ->
+            when (action) {
+                "SetAVTransportURI" ->
+                    if (setCalls.incrementAndGet() <= 2) FakeReply.SoapError(701, "Transition not available")
+                    else FakeReply.Ok
+                else -> FakeReply.Ok
+            }
+        }.use { renderer ->
+            val result = castBlocking(renderer.controlUrl, "http://192.168.3.169:8585/stream.ts?t=tok")
+            assertTrue("701 transitório deve ser recuperado com Stop + nova tentativa", result.success)
+            assertFalse(result.timedOut)
+            assertEquals(3, setCalls.get())
+        }
+    }
+
+    @Test
+    fun `cast reports the UPnP 701 error when the TV never accepts the URI`() {
+        FakeRenderer { action, _ ->
+            if (action == "SetAVTransportURI") FakeReply.SoapError(701, "Transition not available")
+            else FakeReply.Ok
+        }.use { renderer ->
+            val result = castBlocking(renderer.controlUrl, "http://192.168.3.169:8585/stream.ts?t=tok")
+            assertFalse(result.success)
+            assertTrue(result.message.orEmpty().contains("701"))
+        }
+    }
+
+    private fun castBlocking(controlUrl: String, streamUrl: String): com.example.data.service.DlnaCastResult {
+        val latch = CountDownLatch(1)
+        val holder = AtomicReference<com.example.data.service.DlnaCastResult?>(null)
+        DlnaSoapClient().castUrlToDlna(
+            controlUrl = controlUrl,
+            streamUrl = streamUrl,
+            title = "Canal Teste",
+            contentType = "LIVE"
+        ) { result ->
+            holder.set(result)
+            latch.countDown()
+        }
+        assertTrue("cast não terminou em 20s", latch.await(20, TimeUnit.SECONDS))
+        return holder.get()!!
+    }
+
+    private sealed interface FakeReply {
+        data object Ok : FakeReply
+        data class SoapError(val code: Int, val description: String) : FakeReply
+        data object Hang : FakeReply
+    }
+
+    /** Renderizador DLNA mínimo: responde SOAP por ação e permite simular timeout (Play mudo). */
+    private class FakeRenderer(
+        private val responder: (action: String, callIndex: Int) -> FakeReply
+    ) : Closeable {
+        private val server = ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"))
+        private val calls = ConcurrentHashMap<String, Int>()
+        @Volatile private var running = true
+        private val acceptThread = Thread({ acceptLoop() }, "fake-dlna-renderer").apply { isDaemon = true }
+
+        val controlUrl: String = "http://127.0.0.1:${server.localPort}/AVTransport/control"
+
+        init {
+            acceptThread.start()
+        }
+
+        private fun acceptLoop() {
+            while (running) {
+                val socket = try {
+                    server.accept()
+                } catch (_: Exception) {
+                    break
+                }
+                Thread({ handle(socket) }, "fake-dlna-conn").apply { isDaemon = true }.start()
+            }
+        }
+
+        private fun handle(socket: Socket) {
+            try {
+                socket.soTimeout = 25_000
+                val input = socket.getInputStream()
+                val headers = readHeaders(input)
+                val contentLength = Regex("(?i)content-length:\\s*(\\d+)")
+                    .find(headers)?.groupValues?.get(1)?.toIntOrNull() ?: 0
+                var remaining = contentLength
+                val buffer = ByteArray(4096)
+                while (remaining > 0) {
+                    val read = input.read(buffer, 0, minOf(buffer.size, remaining))
+                    if (read < 0) break
+                    remaining -= read
+                }
+
+                val action = Regex("(?i)soapaction:\\s*\"?([^\"\\r\\n]+)")
+                    .find(headers)?.groupValues?.get(1)?.substringAfterLast('#') ?: ""
+                val index = synchronized(calls) {
+                    val next = (calls[action] ?: 0) + 1
+                    calls[action] = next
+                    next
+                }
+
+                when (val reply = responder(action, index)) {
+                    is FakeReply.Ok -> writeResponse(
+                        socket,
+                        200,
+                        "OK",
+                        "<s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\"><s:Body/></s:Envelope>"
+                    )
+                    is FakeReply.SoapError -> writeResponse(
+                        socket,
+                        500,
+                        "Internal Server Error",
+                        "<s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\"><s:Body><s:Fault>" +
+                            "<detail><UPnPError><errorCode>${reply.code}</errorCode>" +
+                            "<errorDescription>${reply.description}</errorDescription></UPnPError></detail>" +
+                            "</s:Fault></s:Body></s:Envelope>"
+                    )
+                    FakeReply.Hang -> Thread.sleep(15_000)
+                }
+            } catch (_: Exception) {
+                // conexão encerrada
+            } finally {
+                try {
+                    socket.close()
+                } catch (_: Exception) {
+                }
+            }
+        }
+
+        private fun readHeaders(input: InputStream): String {
+            val out = StringBuilder()
+            var matched = 0
+            while (true) {
+                val b = input.read()
+                if (b < 0) break
+                out.append(b.toChar())
+                matched = when {
+                    b == '\r'.code && (matched == 0 || matched == 2) -> matched + 1
+                    b == '\n'.code && (matched == 1 || matched == 3) -> matched + 1
+                    else -> 0
+                }
+                if (matched == 4) break
+            }
+            return out.toString()
+        }
+
+        private fun writeResponse(socket: Socket, code: Int, reason: String, body: String) {
+            val bytes = body.toByteArray(Charsets.UTF_8)
+            val head = "HTTP/1.1 $code $reason\r\n" +
+                "Content-Type: text/xml; charset=\"utf-8\"\r\n" +
+                "Content-Length: ${bytes.size}\r\n" +
+                "Connection: close\r\n\r\n"
+            socket.getOutputStream().apply {
+                write(head.toByteArray(Charsets.UTF_8))
+                write(bytes)
+                flush()
+            }
+        }
+
+        override fun close() {
+            running = false
+            try {
+                server.close()
+            } catch (_: Exception) {
+            }
+        }
     }
 
     @Test
