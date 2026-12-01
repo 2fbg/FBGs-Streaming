@@ -19,7 +19,7 @@
         "largeIcon": "https://raw.githubusercontent.com/2fbg/FBGs-Streaming/main/smart-tv/mk21-tv/largeIcon.png",
         "ipkUrl": "https://github.com/2fbg/FBGs-Streaming/releases/download/v3.0.6/mk21play_3.0.6_all.ipk",
         "ipkHash": {
-          "sha256": "4fef39350eda82937a6a671530b029eed161189652143cbbe399859965b17045"
+          "sha256": "b7120ac762f7c230210bda57465bf561fbf14b84c3b9641bb6e6dab5d6e4ab8c"
         },
         "vendor": "MK21"
       }
