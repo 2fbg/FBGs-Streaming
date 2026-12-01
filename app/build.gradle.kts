@@ -120,8 +120,8 @@ android {
     applicationId = "com.aistudio.multiservidor.iptvmk"
     minSdk = 24
     targetSdk = 36
-    versionCode = 309
-    versionName = "3.0.8"
+    versionCode = 310
+    versionName = "3.0.9"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 

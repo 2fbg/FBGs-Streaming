@@ -2,6 +2,15 @@
 
 Todas as alterações notáveis deste projeto serão documentadas neste arquivo.
 
+## [3.0.9] - 2026-12-01 — cast: Play mudo no webOS e retry do erro 701 (Android)
+
+O bundle `ses_5d75f3b1761f4ac6` (Xiaomi 22081212UG, Android 15, v3.0.8 / 309) mostrou a TV LG (`192.168.3.18`) **recebendo** o vídeo enquanto o app anunciava falha:
+
+- **Play sem resposta não é falha:** `SetAVTransportURI` retornava HTTP 200 e, 0,4 s depois, a TV já buscava `/stream.ts` no celular (`cast_http_request`, UA `Neptune/1.1.3`), mas o `Play` SOAP do webOS nunca fechava a resposta e estourava o readTimeout de 4,5 s. O app descartava uma transmissão que estava funcionando. O `Play` agora usa timeout curto (2,5 s) e ausência de resposta vira "pendente": o resultado é decidido pela busca real do stream no servidor local, que já existia.
+- **UPnP 701 recuperável:** as tentativas seguintes eram recusadas com `701 (Transition not available)` porque a TV ainda fechava a sessão anterior, e o app desistia na primeira resposta. O `SetAVTransportURI` passa a repetir com `Stop` + espera progressiva (600 ms, 1,2 s) por até 3 tentativas, mantendo o fallback de metadata vazia em cada uma.
+- **UI do cast:** a verificação de fetch no celular roda também quando o SOAP termina em timeout (antes só em sucesso); timeout não dispara mais o fallback automático para a URL direta (era o que provocava o 701) e ganhou mensagem própria apontando a aba ESPELHAR VIA WEB.
+- **Testes:** `DlnaCastTest` cobre, com um renderizador DLNA falso, Play mudo (sucesso pendente), 701 transitório recuperado em 3 tentativas e 701 permanente reportado ao usuário.
+
 ## [Não lançado] - descoberta DLNA sem depender de multicast + cast confirmado (Android)
 
 Com a 3.0.7 instalada a TV continuou sem receber o vídeo, tanto no Wi-Fi 5 GHz quanto no 2,4 GHz trocando os dois aparelhos de rede. Duas causas ficam de pé nesse cenário e as duas foram atacadas:
