@@ -2,7 +2,15 @@
 
 Todas as alterações notáveis deste projeto serão documentadas neste arquivo.
 
-## [Não lançado] - cast DLNA instrumentado (Android)
+## [Não lançado] - descoberta DLNA sem depender de multicast + cast confirmado (Android)
+
+Com a 3.0.7 instalada a TV continuou sem receber o vídeo, tanto no Wi-Fi 5 GHz quanto no 2,4 GHz trocando os dois aparelhos de rede. Duas causas ficam de pé nesse cenário e as duas foram atacadas:
+
+- **Descoberta sem multicast:** roteador com IGMP snooping (comum nas duas faixas) ou isolamento parcial descarta o M-SEARCH enviado para `239.255.255.250` e a TV nunca responde — sem nenhum evento de rejeição, porque o pacote nem chega a voltar. A varredura agora envia a primeira rajada também por broadcast (`255.255.255.255` e `x.y.z.255` de cada interface de LAN) e por unicast host a host na `/24` local, registrando `dlna_probe_targets` com os IPs/interfaces usados. As travas de segurança seguem iguais (só IPv4 privado, `controlURL` no mesmo host).
+- **Cast confirmado de verdade:** `SetAVTransportURI` + `Play` retornando HTTP 200 só prova que a TV aceitou o comando; antes o app anunciava "Transmitindo" mesmo quando a TV nunca conseguia buscar o vídeo. O servidor local passou a contar requisições por IP (`cast_http_request`) e o app espera até 10 s pela primeira busca da TV: sem ela, o cast não é dado como concluído, o evento `cast_fetch_missing` registra porta e contadores, e o modo proxy cai automaticamente para a URL direta antes de mostrar erro. A mensagem final aponta isolamento de clientes (AP isolation) ou firewall quando a TV aceita o comando e não busca o stream.
+- **Tela de busca:** o aviso de "nenhuma TV encontrada" agora cita o isolamento de clientes do roteador, que é a causa mais comum quando o IP manual também falha.
+
+## [3.0.7] - 2026-12-01 — cast DLNA instrumentado (Android)
 
 O bundle `ses_3c28c56895d240ed` (v3.0.6 / 307) não trouxe **um único evento de DLNA**: descoberta, escolha da TV e comandos SOAP só escreviam no logcat, então o diagnóstico não distinguia "nenhuma TV apareceu" de "a TV recusou o comando" ou de "a TV nunca alcançou o celular".
 

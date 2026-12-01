@@ -89,8 +89,10 @@ import com.example.data.service.DLNADevice
 import com.example.data.service.LocalCastServer
 import com.example.ui.theme.GoldPremium
 import com.example.utils.ObservabilityLogger
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 @Composable
 fun SmartTvCastDialog(
@@ -144,7 +146,7 @@ fun SmartTvCastDialog(
 
     val discoveredDlnaList = remember { mutableStateListOf<DLNADevice>() }
 
-    fun sendMediaToDevice(device: DLNADevice, preferProxy: Boolean) {
+    fun sendMediaToDevice(device: DLNADevice, preferProxy: Boolean, autoFallback: Boolean = true) {
         val key = "${device.ipAddress}|${device.controlUrl}"
         connectingDeviceKey = key
         castErrorMessage = null
@@ -166,6 +168,7 @@ fun SmartTvCastDialog(
         } else {
             playlistItem.url
         }
+        val requestsBefore = LocalCastServer.httpServer.streamRequestCount(device.ipAddress)
 
         LocalCastServer.castUrlToDlna(
             controlUrl = device.controlUrl,
@@ -173,35 +176,69 @@ fun SmartTvCastDialog(
             title = playlistItem.name,
             contentType = playlistItem.contentType
         ) { result ->
-            coroutineScope.launch(Dispatchers.Main) {
-                connectingDeviceKey = null
-                ObservabilityLogger.logEvent(
-                    event = "cast_result",
-                    phase = "cast",
-                    severity = if (result.success) ObservabilityLogger.Severity.INFO else ObservabilityLogger.Severity.WARN,
-                    message = result.message,
-                    meta = mapOf(
-                        "ok" to result.success,
-                        "httpCode" to result.httpCode,
-                        "tvHost" to device.ipAddress,
-                        "deliveryMode" to if (preferProxy) "proxy" else "direct"
-                    )
-                )
-                if (result.success) {
-                    LocalCastServer.pairedDevice = device
-                    LocalCastServer.dlnaDeviceIp = device.ipAddress
-                    pairedDevice = device
-                    castErrorMessage = null
-                    lastFailedDevice = null
-                    Toast.makeText(
-                        context,
-                        "Transmitindo para ${device.friendlyName}",
-                        Toast.LENGTH_SHORT
-                    ).show()
+            coroutineScope.launch(Dispatchers.IO) {
+                // A TV aceitar o comando SOAP não prova que o cast funciona: só existe transmissão se
+                // ela buscar o vídeo aqui no celular. O modo direto não passa pelo servidor local,
+                // então apenas o proxy é verificável.
+                val tvFetched = if (result.success && preferProxy) {
+                    awaitTvStreamFetch(device.ipAddress, requestsBefore)
                 } else {
-                    lastFailedDevice = device
-                    castErrorMessage = result.message
-                        ?: "A TV não conseguiu abrir este formato de vídeo."
+                    result.success
+                }
+                withContext(Dispatchers.Main) {
+                    connectingDeviceKey = null
+                    ObservabilityLogger.logEvent(
+                        event = "cast_result",
+                        phase = "cast",
+                        severity = if (tvFetched) ObservabilityLogger.Severity.INFO else ObservabilityLogger.Severity.WARN,
+                        message = result.message,
+                        meta = mapOf(
+                            "ok" to result.success,
+                            "httpCode" to result.httpCode,
+                            "tvHost" to device.ipAddress,
+                            "deliveryMode" to if (preferProxy) "proxy" else "direct",
+                            "tvFetchedStream" to tvFetched
+                        )
+                    )
+                    if (result.success && tvFetched) {
+                        LocalCastServer.pairedDevice = device
+                        LocalCastServer.dlnaDeviceIp = device.ipAddress
+                        pairedDevice = device
+                        castErrorMessage = null
+                        lastFailedDevice = null
+                        Toast.makeText(
+                            context,
+                            "Transmitindo para ${device.friendlyName}",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    } else if (result.success) {
+                        ObservabilityLogger.logEvent(
+                            event = "cast_fetch_missing",
+                            phase = "cast",
+                            severity = ObservabilityLogger.Severity.ERROR,
+                            message = "TV aceitou o comando mas não buscou o stream no celular",
+                            meta = mapOf(
+                                "tvHost" to device.ipAddress,
+                                "port" to LocalCastServer.serverPort,
+                                "tvRequests" to LocalCastServer.httpServer.streamRequestCount(device.ipAddress),
+                                "anyRequest" to LocalCastServer.httpServer.streamRequestTotal()
+                            )
+                        )
+                        if (autoFallback) {
+                            // Muitas TVs abrem o link direto e engasgam no proxy local: tenta o outro
+                            // modo antes de acusar erro para o usuário.
+                            sendMediaToDevice(device, preferProxy = false, autoFallback = false)
+                        } else {
+                            lastFailedDevice = device
+                            castErrorMessage = "A TV aceitou a transmissão, mas não buscou o vídeo no " +
+                                "celular (porta ${LocalCastServer.serverPort}). Isso costuma ser isolamento " +
+                                "de clientes (AP isolation) no roteador ou firewall bloqueando a rede local."
+                        }
+                    } else {
+                        lastFailedDevice = device
+                        castErrorMessage = result.message
+                            ?: "A TV não conseguiu abrir este formato de vídeo."
+                    }
                 }
             }
         }
@@ -502,7 +539,7 @@ fun SmartTvCastDialog(
                                             fontWeight = FontWeight.SemiBold
                                         )
                                         Text(
-                                            text = "Confirme se a TV está ligada no mesmo Wi-Fi, digite o IP dela abaixo ou use a aba Navegador Web.",
+                                            text = "Confirme se a TV está ligada no mesmo Wi-Fi, digite o IP dela abaixo ou use a aba Navegador Web. Se o IP manual também falhar, desative o isolamento de clientes (AP isolation) do roteador.",
                                             color = Color(0xFF9CA3AF),
                                             fontSize = 12.sp,
                                             lineHeight = 16.sp
@@ -714,6 +751,19 @@ fun SmartTvCastDialog(
             }
         }
     }
+}
+
+/**
+ * Espera a TV buscar o stream no servidor local. Sem essa confirmação o app anunciava "Transmitindo"
+ * mesmo quando o roteador bloqueava a conexão da TV com o celular.
+ */
+private suspend fun awaitTvStreamFetch(tvIp: String, requestsBefore: Int, timeoutMs: Long = 10_000L): Boolean {
+    val deadline = System.currentTimeMillis() + timeoutMs
+    while (System.currentTimeMillis() < deadline) {
+        if (LocalCastServer.httpServer.streamRequestCount(tvIp) > requestsBefore) return true
+        delay(300)
+    }
+    return false
 }
 
 @Composable

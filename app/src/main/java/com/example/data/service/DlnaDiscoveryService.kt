@@ -7,8 +7,10 @@ import com.example.utils.ObservabilityLogger
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.HttpURLConnection
+import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.InetSocketAddress
+import java.net.NetworkInterface
 import java.net.SocketTimeoutException
 import java.net.URL
 import java.util.Locale
@@ -235,29 +237,60 @@ class DlnaDiscoveryService {
                     }
                 }
 
-                socket = DatagramSocket(null).apply {
-                    reuseAddress = true
-                    bind(InetSocketAddress(0))
-                    soTimeout = 700
+                val activeSocket = DatagramSocket(null)
+                socket = activeSocket
+                activeSocket.reuseAddress = true
+                activeSocket.bind(InetSocketAddress(0))
+                activeSocket.soTimeout = 700
+                try {
+                    activeSocket.broadcast = true
+                } catch (e: Exception) {
+                    Log.w(TAG, "SO_BROADCAST indisponível: ${e.message}")
                 }
 
-                val target = InetAddress.getByName(SSDP_MULTICAST_ADDR)
+                val multicastTarget = InetAddress.getByName(SSDP_MULTICAST_ADDR)
+                val localIps = localIpv4Addresses()
+                val broadcastTargets = buildBroadcastProbeTargets(localIps)
+                val hostTargets = buildHostSweepTargets(localIps)
+                ObservabilityLogger.logEvent(
+                    event = "dlna_probe_targets",
+                    phase = "cast",
+                    correlationId = scanCorrelationId,
+                    meta = mapOf(
+                        "localIps" to localIps.joinToString(",") { it.hostAddress.orEmpty() },
+                        "broadcast" to broadcastTargets.size,
+                        "hostSweep" to hostTargets.size
+                    )
+                )
 
-                fun sendProbes() {
+                fun sendTo(address: InetAddress, searchTarget: String) {
+                    val bytes = buildMSearchPayload(SSDP_MULTICAST_ADDR, searchTarget).toByteArray(Charsets.UTF_8)
+                    try {
+                        activeSocket.send(DatagramPacket(bytes, bytes.size, address, SSDP_PORT))
+                    } catch (e: Exception) {
+                        Log.w(TAG, "Falha no M-SEARCH para ${address.hostAddress}: ${e.message}")
+                    }
+                }
+
+                // Multicast sozinho não basta: roteador com IGMP snooping (comum em 2.4 GHz e 5 GHz)
+                // e isolamento parcial descartam o M-SEARCH e a TV nunca aparece na lista. Por isso a
+                // primeira rajada também vai por broadcast e por unicast host a host na mesma sub-rede.
+                fun sendProbes(sweep: Boolean) {
                     for (st in SEARCH_TARGETS) {
-                        val query = buildMSearchPayload(SSDP_MULTICAST_ADDR, st)
-                        val bytes = query.toByteArray(Charsets.UTF_8)
-                        val packet = DatagramPacket(bytes, bytes.size, target, SSDP_PORT)
-                        try {
-                            socket.send(packet)
-                        } catch (e: Exception) {
-                            Log.w(TAG, "Failed sending SSDP probe for $st: ${e.message}")
+                        sendTo(multicastTarget, st)
+                        for (address in broadcastTargets) {
+                            sendTo(address, st)
+                        }
+                        if (sweep) {
+                            for (address in hostTargets) {
+                                sendTo(address, st)
+                            }
                         }
                     }
                 }
 
                 // Dispara 2 rajadas SSDP para compensar perda de pacotes UDP em Wi-Fi doméstico
-                sendProbes()
+                sendProbes(sweep = true)
 
                 val buffer = ByteArray(8192)
                 val responsePacket = DatagramPacket(buffer, buffer.size)
@@ -272,11 +305,11 @@ class DlnaDiscoveryService {
                 while (System.currentTimeMillis() - startTime < listenWindowMs) {
                     if (!sentSecondWave && System.currentTimeMillis() - startTime >= 450L) {
                         sentSecondWave = true
-                        sendProbes()
+                        sendProbes(sweep = false)
                     }
                     try {
                         responsePacket.length = buffer.size
-                        socket.receive(responsePacket)
+                        activeSocket.receive(responsePacket)
                         val response = String(responsePacket.data, 0, responsePacket.length, Charsets.UTF_8)
                         val locationUrl = extractLocationHeader(response)
                         val sourceIp = responsePacket.address?.hostAddress.orEmpty()
@@ -569,6 +602,73 @@ class DlnaDiscoveryService {
                 }
             }
         }, "mk21-dlna-probe").start()
+    }
+
+    /**
+     * Broadcast dirigido (x.y.z.255) de cada IPv4 local + 255.255.255.255: caminho que continua
+     * funcionando quando o roteador descarta o multicast do SSDP.
+     */
+    private fun buildBroadcastProbeTargets(localIps: List<Inet4Address>): List<InetAddress> {
+        val targets = LinkedHashSet<InetAddress>()
+        try {
+            targets.add(InetAddress.getByName("255.255.255.255"))
+        } catch (_: Exception) {
+        }
+        for (local in localIps) {
+            val octets = (local.hostAddress ?: continue).split('.')
+            if (octets.size != 4) continue
+            try {
+                targets.add(InetAddress.getByName("${octets[0]}.${octets[1]}.${octets[2]}.255"))
+            } catch (_: Exception) {
+            }
+        }
+        return targets.toList()
+    }
+
+    /** Varredura unicast host a host na /24 local (1..254), sem repetir o IP do próprio celular. */
+    private fun buildHostSweepTargets(localIps: List<Inet4Address>): List<InetAddress> {
+        val targets = ArrayList<InetAddress>()
+        val ownIps = localIps.mapNotNull { it.hostAddress }.toSet()
+        for (local in localIps) {
+            val octets = (local.hostAddress ?: continue).split('.')
+            if (octets.size != 4) continue
+            val prefix = "${octets[0]}.${octets[1]}.${octets[2]}"
+            for (last in 1..254) {
+                val candidate = "$prefix.$last"
+                if (candidate in ownIps) continue
+                try {
+                    targets.add(InetAddress.getByName(candidate))
+                } catch (_: Exception) {
+                }
+            }
+        }
+        return targets
+    }
+
+    /** IPv4 das interfaces de LAN (wlan/eth/ap): celular no Wi-Fi ou na Ethernet, nunca rede móvel. */
+    private fun localIpv4Addresses(): List<Inet4Address> {
+        val out = ArrayList<Inet4Address>()
+        try {
+            val interfaces = NetworkInterface.getNetworkInterfaces() ?: return out
+            while (interfaces.hasMoreElements()) {
+                val intf = interfaces.nextElement()
+                if (!intf.isUp || intf.isLoopback) continue
+                val name = intf.name.lowercase(Locale.US)
+                val isLanInterface = name.startsWith("wlan") || name.startsWith("eth") ||
+                    name.startsWith("ap") || name.startsWith("wifi") || name.startsWith("softap")
+                if (!isLanInterface) continue
+                val addrs = intf.inetAddresses
+                while (addrs.hasMoreElements()) {
+                    val addr = addrs.nextElement()
+                    if (addr is Inet4Address && !addr.isLoopbackAddress) {
+                        out.add(addr)
+                    }
+                }
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Falha ao listar IPv4 locais: ${e.message}")
+        }
+        return out
     }
 
     private fun buildMSearchPayload(host: String, searchTarget: String): String {

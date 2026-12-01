@@ -40,6 +40,10 @@ class LocalHttpServer {
     private var executorService: ExecutorService? = null
     private val streamRevisionCounter = AtomicInteger(1)
 
+    // A TV aceitar o comando SOAP não prova que ela buscou o vídeo: contamos as requisições por IP
+    // para o app confirmar o cast e distinguir "não alcançou o celular" de "token recusado".
+    private val peerRequestCounts = java.util.concurrent.ConcurrentHashMap<String, AtomicInteger>()
+
     private val relayClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
             .followRedirects(true)
@@ -79,6 +83,17 @@ class LocalHttpServer {
     var tvCurrentTimeSeconds: Float = 0.0f
 
     fun currentStreamRevision(): Int = streamRevisionCounter.get()
+
+    fun streamRequestCount(peerIp: String): Int =
+        peerRequestCounts[peerIp.trim()]?.get() ?: 0
+
+    fun streamRequestTotal(): Int =
+        peerRequestCounts.values.fold(0) { total, counter -> total + counter.get() }
+
+    private fun registerPeerRequest(peerHost: String) {
+        if (peerHost.isBlank()) return
+        peerRequestCounts.getOrPut(peerHost) { AtomicInteger(0) }.incrementAndGet()
+    }
 
     @Synchronized
     fun startServer(context: Context, item: PlaylistItem): String? {
@@ -255,13 +270,15 @@ class LocalHttpServer {
             // servidor inalcançável de token recusado. /api/status fica de fora para não inundar o log.
             val probedPath = path.substringBefore('?')
             if (probedPath == "/" || probedPath == "/stream" || probedPath.startsWith("/stream.") || probedPath == "/hls") {
+                val peerHost = socket.inetAddress?.hostAddress.orEmpty()
+                registerPeerRequest(peerHost)
                 ObservabilityLogger.logEvent(
                     event = "cast_http_request",
                     phase = "cast",
                     severity = if (isAuthorized(path)) ObservabilityLogger.Severity.INFO else ObservabilityLogger.Severity.WARN,
                     meta = mapOf(
                         "path" to probedPath,
-                        "peer" to socket.inetAddress?.hostAddress.orEmpty(),
+                        "peer" to peerHost,
                         "authorized" to isAuthorized(path),
                         "ua" to (requestHeaders["user-agent"] ?: "")
                     )
