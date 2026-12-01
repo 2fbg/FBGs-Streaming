@@ -6,6 +6,7 @@ import android.util.Base64
 import android.util.Log
 import com.example.data.model.PlaylistItem
 import com.example.network.StreamHeadersRegistry
+import com.example.utils.ObservabilityLogger
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -83,7 +84,7 @@ class LocalHttpServer {
     fun startServer(context: Context, item: PlaylistItem): String? {
         activeItem = item
         if (isRunning && serverSocket != null && serverSocket?.isClosed == false) {
-            return getCastUrl(context)
+            return reportServerStarted(context, "reuse")
         }
 
         sessionToken = generateSessionToken()
@@ -95,7 +96,7 @@ class LocalHttpServer {
                 serverPort = socket.localPort
             }
             startAcceptLoop()
-            return getCastUrl(context)
+            return reportServerStarted(context, "primary")
         } catch (e: Exception) {
             Log.e(TAG, "Error starting server on primary port $serverPort, trying fallback", e)
             try {
@@ -103,20 +104,42 @@ class LocalHttpServer {
                 val socket = ServerSocket(serverPort)
                 serverSocket = socket
                 startAcceptLoop()
-                return getCastUrl(context)
+                return reportServerStarted(context, "fallback_9015")
             } catch (ex: Exception) {
                 try {
                     val socket = ServerSocket(0)
                     serverSocket = socket
                     serverPort = socket.localPort
                     startAcceptLoop()
-                    return getCastUrl(context)
+                    return reportServerStarted(context, "ephemeral")
                 } catch (e2: Exception) {
                     Log.e(TAG, "Failed server fallback setup", e2)
                 }
             }
         }
+        // Chegou até aqui sem socket: a TV nunca vai conseguir buscar o stream, então isso precisa
+        // aparecer no diagnóstico em vez de virar só a mensagem "não foi possível iniciar o servidor".
+        ObservabilityLogger.logEvent(
+            event = "cast_server_error",
+            phase = "cast",
+            severity = ObservabilityLogger.Severity.ERROR,
+            meta = mapOf("reason" to "bind_failed", "port" to serverPort)
+        )
         return null
+    }
+
+    private fun reportServerStarted(context: Context, bindMode: String): String {
+        val localHost = try {
+            getLocalIpAddress(context)
+        } catch (_: Exception) {
+            "unknown"
+        }
+        ObservabilityLogger.logEvent(
+            event = "cast_server_start",
+            phase = "cast",
+            meta = mapOf("port" to serverPort, "bindMode" to bindMode, "localHost" to localHost)
+        )
+        return getCastUrl(context)
     }
 
     private fun startAcceptLoop() {
@@ -134,6 +157,12 @@ class LocalHttpServer {
                     // que não são da rede local/loopback/VPN antes de qualquer leitura.
                     if (!CastNetworkPolicy.isLanPeer(socket.inetAddress)) {
                         Log.w(TAG, "Conexão recusada de par fora da rede local: ${socket.inetAddress?.hostAddress}")
+                        ObservabilityLogger.logEvent(
+                            event = "cast_peer_rejected",
+                            phase = "cast",
+                            severity = ObservabilityLogger.Severity.WARN,
+                            meta = mapOf("reason" to "not_lan_peer", "peer" to socket.inetAddress?.hostAddress.orEmpty())
+                        )
                         try { socket.close() } catch (_: Exception) {}
                         continue
                     }
@@ -221,6 +250,23 @@ class LocalHttpServer {
             val parts = firstLine.split(" ")
             val method = parts.getOrNull(0)?.uppercase(Locale.US) ?: ""
             val path = parts.getOrNull(1) ?: "/"
+
+            // Prova de que a TV alcançou o celular: sem isso, "não abriu na TV" não distinguia
+            // servidor inalcançável de token recusado. /api/status fica de fora para não inundar o log.
+            val probedPath = path.substringBefore('?')
+            if (probedPath == "/" || probedPath == "/stream" || probedPath.startsWith("/stream.") || probedPath == "/hls") {
+                ObservabilityLogger.logEvent(
+                    event = "cast_http_request",
+                    phase = "cast",
+                    severity = if (isAuthorized(path)) ObservabilityLogger.Severity.INFO else ObservabilityLogger.Severity.WARN,
+                    meta = mapOf(
+                        "path" to probedPath,
+                        "peer" to socket.inetAddress?.hostAddress.orEmpty(),
+                        "authorized" to isAuthorized(path),
+                        "ua" to (requestHeaders["user-agent"] ?: "")
+                    )
+                )
+            }
 
             val outputStream = BufferedOutputStream(socket.getOutputStream(), 16 * 1024)
 

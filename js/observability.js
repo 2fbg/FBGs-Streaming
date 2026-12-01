@@ -179,8 +179,8 @@
 
     var sessionId = generateAnonymousId('ses');
     var platform = detectPlatform(opts.platform);
-    var version = String(opts.version || '3.0.6');
-    var build = Number(opts.build || 307);
+    var version = String(opts.version || '3.0.7');
+    var build = Number(opts.build || 308);
     var currentScreen = String(opts.initialScreen || 'boot');
     var buffer = [];
     var dirty = false;

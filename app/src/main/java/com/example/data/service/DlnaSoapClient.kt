@@ -1,6 +1,8 @@
 package com.example.data.service
 
 import android.util.Log
+import com.example.utils.LogSanitizer
+import com.example.utils.ObservabilityLogger
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.Locale
@@ -145,6 +147,17 @@ class DlnaSoapClient {
         onResult: ((DlnaCastResult) -> Unit)? = null
     ) {
         Thread({
+            val castCorrelationId = ObservabilityLogger.startTimer("dlna_cast")
+            ObservabilityLogger.logEvent(
+                event = "dlna_cast_start",
+                phase = "cast",
+                correlationId = castCorrelationId,
+                meta = mapOf(
+                    "tvHost" to LogSanitizer.extractSafeHost(controlUrl),
+                    "mediaHost" to LogSanitizer.extractSafeHost(streamUrl),
+                    "contentType" to contentType
+                )
+            )
             try {
                 // 1. Limpa sessão anterior no renderizador (best-effort) para evitar UPnP 701 em Samsung/LG
                 sendSoapAction(controlUrl, "$AV_TRANSPORT_NS#Stop", buildStopEnvelope())
@@ -157,6 +170,7 @@ class DlnaSoapClient {
                 val didl = buildDidlLiteXml(streamUrl, title, contentType)
                 val setUriEnvelope = buildSetAvTransportUriEnvelope(streamUrl, didl)
                 var setRes = sendSoapAction(controlUrl, "$AV_TRANSPORT_NS#SetAVTransportURI", setUriEnvelope)
+                logCastStep(castCorrelationId, "set_av_transport", setRes)
 
                 // 3. Fallback: muitas TVs LG webOS / Samsung mais antigas rejeitam DIDL-Lite específico (714/500)
                 // mas reproduzem perfeitamente quando CurrentURIMetaData é vazio.
@@ -164,11 +178,20 @@ class DlnaSoapClient {
                     Log.w(TAG, "SetAVTransportURI with DIDL failed (${setRes.httpCode}), retrying with empty metadata")
                     val minimalEnvelope = buildSetAvTransportUriEnvelope(streamUrl, null)
                     setRes = sendSoapAction(controlUrl, "$AV_TRANSPORT_NS#SetAVTransportURI", minimalEnvelope)
+                    logCastStep(castCorrelationId, "set_av_transport_minimal_metadata", setRes)
                 }
 
                 if (!setRes.success) {
                     val reason = setRes.message ?: "A TV recusou o endereço do vídeo (HTTP ${setRes.httpCode})."
                     Log.e(TAG, "SetAVTransportURI failed on $controlUrl: $reason")
+                    ObservabilityLogger.endTimer(
+                        key = "dlna_cast",
+                        event = "dlna_cast_end",
+                        phase = "cast",
+                        severity = ObservabilityLogger.Severity.ERROR,
+                        message = reason,
+                        meta = mapOf("ok" to false, "stage" to "set_av_transport", "httpCode" to setRes.httpCode)
+                    )
                     onResult?.invoke(DlnaCastResult(false, reason, setRes.httpCode))
                     return@Thread
                 }
@@ -181,6 +204,7 @@ class DlnaSoapClient {
 
                 // 5. Envia Play (com 1 retry caso a TV ainda esteja em TRANSITIONING / erro 701)
                 var playRes = sendSoapAction(controlUrl, "$AV_TRANSPORT_NS#Play", buildPlayEnvelope())
+                logCastStep(castCorrelationId, "play", playRes)
                 if (!playRes.success && playRes.httpCode in 400..599) {
                     try {
                         Thread.sleep(600)
@@ -191,17 +215,51 @@ class DlnaSoapClient {
 
                 if (playRes.success) {
                     Log.d(TAG, "Cast commands succeeded on DLNA target: $controlUrl")
+                    ObservabilityLogger.endTimer(
+                        key = "dlna_cast",
+                        event = "dlna_cast_end",
+                        phase = "cast",
+                        meta = mapOf("ok" to true, "stage" to "play", "httpCode" to playRes.httpCode)
+                    )
                     onResult?.invoke(DlnaCastResult(true, null, playRes.httpCode))
                 } else {
                     val reason = playRes.message ?: "A TV aceitou o link mas falhou ao iniciar a reprodução (HTTP ${playRes.httpCode})."
                     Log.w(TAG, "DLNA Play failed on $controlUrl: $reason")
+                    ObservabilityLogger.endTimer(
+                        key = "dlna_cast",
+                        event = "dlna_cast_end",
+                        phase = "cast",
+                        severity = ObservabilityLogger.Severity.ERROR,
+                        message = reason,
+                        meta = mapOf("ok" to false, "stage" to "play", "httpCode" to playRes.httpCode)
+                    )
                     onResult?.invoke(DlnaCastResult(false, reason, playRes.httpCode))
                 }
             } catch (e: Exception) {
                 Log.e(TAG, "DLNA Cast sequence failed", e)
+                ObservabilityLogger.endTimer(
+                    key = "dlna_cast",
+                    event = "dlna_cast_end",
+                    phase = "cast",
+                    severity = ObservabilityLogger.Severity.ERROR,
+                    message = e.message,
+                    meta = mapOf("ok" to false, "stage" to "exception", "tvHost" to LogSanitizer.extractSafeHost(controlUrl))
+                )
                 onResult?.invoke(DlnaCastResult(false, "Erro de rede ao conectar na TV: ${e.message}"))
             }
         }, "mk21-dlna-cast").start()
+    }
+
+    /** Cada passo SOAP vira um evento: sem isso a TV recusar o comando não deixava rastro no diagnóstico. */
+    private fun logCastStep(correlationId: String, action: String, result: DlnaCastResult) {
+        ObservabilityLogger.logEvent(
+            event = "dlna_cast_step",
+            phase = "cast",
+            severity = if (result.success) ObservabilityLogger.Severity.INFO else ObservabilityLogger.Severity.WARN,
+            correlationId = correlationId,
+            message = result.message,
+            meta = mapOf("action" to action, "ok" to result.success, "httpCode" to result.httpCode)
+        )
     }
 
     fun pauseDlna(controlUrl: String) {

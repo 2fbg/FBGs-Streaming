@@ -2,7 +2,15 @@
 
 Todas as alterações notáveis deste projeto serão documentadas neste arquivo.
 
-## [Não lançado] - ajustes derivados do diagnóstico da v3.0.5 (Android)
+## [Não lançado] - cast DLNA instrumentado (Android)
+
+O bundle `ses_3c28c56895d240ed` (v3.0.6 / 307) não trouxe **um único evento de DLNA**: descoberta, escolha da TV e comandos SOAP só escreviam no logcat, então o diagnóstico não distinguia "nenhuma TV apareceu" de "a TV recusou o comando" ou de "a TV nunca alcançou o celular".
+
+- **Rastro do cast no diagnóstico:** novos eventos `dlna_scan_start`, `dlna_device_found`, `dlna_device_rejected` (com motivo), `dlna_scan_complete` (encontrados/descartados), `dlna_cast_start`, `dlna_cast_step` (Stop / SetAVTransportURI / Play, com HTTP e erro UPnP) e `dlna_cast_end`, além de `cast_server_start` (porta e IP local usado no link), `cast_server_error`, `cast_peer_rejected` e `cast_http_request` (a TV buscou a página/stream e se o token foi aceito).
+- **TV com duas interfaces na descoberta:** quando o `LOCATION` do SSDP é um IPv4 privado diferente do IP que respondeu (Wi-Fi + Ethernet), a checagem é refeita sem exigir IP idêntico, mantendo as demais travas (http, faixa RFC 1918 e `controlURL` no mesmo host) e registrando `dlna_location_relaxed`. Antes a TV era descartada em silêncio.
+- **Motivo do descarte visível:** aparelho sem serviço AVTransport, descrição vazia ou `controlURL` em outro host passam a aparecer com o motivo no lugar de simplesmente não entrar na lista de TVs.
+
+## [3.0.6] - 2026-12-01 — ajustes derivados do diagnóstico da v3.0.5 (Android)
 
 Correções extraídas do bundle de diagnóstico `ses_aeb3a1f23a3e4196` (Xiaomi 22081212UG, Android 15, v3.0.5 / Code 306). O carimbo de versão e o `mk21.apk` continuam sendo gerados no release (`npm run bump` + build assinado).
 

@@ -88,6 +88,7 @@ import com.example.data.model.PlaylistItem
 import com.example.data.service.DLNADevice
 import com.example.data.service.LocalCastServer
 import com.example.ui.theme.GoldPremium
+import com.example.utils.ObservabilityLogger
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 
@@ -118,6 +119,12 @@ fun SmartTvCastDialog(
         } else {
             castUrl = LocalCastServer.getCastUrl(context)
             serverError = "Não foi possível iniciar o servidor local na rede Wi-Fi."
+            ObservabilityLogger.logEvent(
+                event = "cast_server_error",
+                phase = "cast",
+                severity = ObservabilityLogger.Severity.ERROR,
+                meta = mapOf("reason" to "start_failed_from_dialog")
+            )
         }
     }
 
@@ -144,6 +151,15 @@ fun SmartTvCastDialog(
         lastFailedDevice = null
         LocalCastServer.useLocalProxyForDlna = preferProxy
         useLocalProxy = preferProxy
+        ObservabilityLogger.logEvent(
+            event = "cast_target_selected",
+            phase = "cast",
+            meta = mapOf(
+                "tvHost" to device.ipAddress,
+                "deliveryMode" to if (preferProxy) "proxy" else "direct",
+                "contentType" to playlistItem.contentType
+            )
+        )
 
         val targetMediaUrl = if (preferProxy) {
             LocalCastServer.getStreamProxyUrl(context, playlistItem)
@@ -159,6 +175,18 @@ fun SmartTvCastDialog(
         ) { result ->
             coroutineScope.launch(Dispatchers.Main) {
                 connectingDeviceKey = null
+                ObservabilityLogger.logEvent(
+                    event = "cast_result",
+                    phase = "cast",
+                    severity = if (result.success) ObservabilityLogger.Severity.INFO else ObservabilityLogger.Severity.WARN,
+                    message = result.message,
+                    meta = mapOf(
+                        "ok" to result.success,
+                        "httpCode" to result.httpCode,
+                        "tvHost" to device.ipAddress,
+                        "deliveryMode" to if (preferProxy) "proxy" else "direct"
+                    )
+                )
                 if (result.success) {
                     LocalCastServer.pairedDevice = device
                     LocalCastServer.dlnaDeviceIp = device.ipAddress

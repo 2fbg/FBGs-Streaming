@@ -3,6 +3,7 @@ package com.example.data.service
 import android.content.Context
 import android.net.wifi.WifiManager
 import android.util.Log
+import com.example.utils.ObservabilityLogger
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.HttpURLConnection
@@ -74,17 +75,22 @@ class DlnaDiscoveryService {
         }
 
         internal fun parseDeviceDescriptionXml(xml: String, descUrl: String, fallbackIp: String): DLNADevice? {
-            if (xml.isBlank()) return null
+            if (xml.isBlank()) {
+                logRejectedDevice("empty_description", fallbackIp, descUrl)
+                return null
+            }
 
             val avTransportControl = extractServiceControlUrl(xml, "AVTransport")
             // Só aceita dispositivos que realmente expõem serviço AVTransport
             if (avTransportControl.isNullOrBlank()) {
+                logRejectedDevice("no_av_transport_service", fallbackIp, descUrl)
                 return null
             }
 
             val parsedUrl = try {
                 URL(descUrl)
             } catch (_: Exception) {
+                logRejectedDevice("invalid_description_url", fallbackIp, descUrl)
                 return null
             }
 
@@ -98,11 +104,15 @@ class DlnaDiscoveryService {
             val resolvedControlUrl = try {
                 resolveUpnpUrl(descUrl, urlBase, avTransportControl)
             } catch (_: Exception) {
+                logRejectedDevice("control_url_unresolved", fallbackIp, descUrl)
                 return null
             }
             // controlURL absoluto ou URLBase apontando para outro host faria o app enviar o comando
             // (com a URL do stream e o token) para fora do dispositivo que respondeu.
-            if (!CastNetworkPolicy.isSameHost(descUrl, resolvedControlUrl)) return null
+            if (!CastNetworkPolicy.isSameHost(descUrl, resolvedControlUrl)) {
+                logRejectedDevice("control_url_other_host", fallbackIp, descUrl)
+                return null
+            }
 
             val renderingControlRaw = extractServiceControlUrl(xml, "RenderingControl")
             val resolvedRenderingUrl = renderingControlRaw?.let {
@@ -147,6 +157,23 @@ class DlnaDiscoveryService {
             return null
         }
 
+        /**
+         * Sem isso um aparelho descartado na descoberta some sem rastro no diagnóstico: o bundle só
+         * mostrava o que o player fazia, nunca por que nenhuma TV aparecia na lista.
+         */
+        internal fun logRejectedDevice(reason: String, host: String, descriptionUrl: String) {
+            ObservabilityLogger.logEvent(
+                event = "dlna_device_rejected",
+                phase = "cast",
+                severity = ObservabilityLogger.Severity.WARN,
+                meta = mapOf(
+                    "reason" to reason,
+                    "host" to host,
+                    "descHost" to com.example.utils.LogSanitizer.extractSafeHost(descriptionUrl)
+                )
+            )
+        }
+
         private fun decodeBasicXmlEntities(input: String): String {
             return input
                 .replace("&amp;", "&")
@@ -182,6 +209,19 @@ class DlnaDiscoveryService {
             var multicastLock: WifiManager.MulticastLock? = null
             var socket: DatagramSocket? = null
             val fetchExecutor = Executors.newCachedThreadPool()
+            val scanCorrelationId = ObservabilityLogger.startTimer("dlna_scan")
+            val foundCounter = AtomicInteger(0)
+            val rejectedCounter = AtomicInteger(0)
+            ObservabilityLogger.logEvent(
+                event = "dlna_scan_start",
+                phase = "cast",
+                correlationId = scanCorrelationId,
+                meta = mapOf(
+                    "mode" to "ssdp",
+                    "targets" to SEARCH_TARGETS.size,
+                    "hasContext" to (context != null)
+                )
+            )
             try {
                 if (context != null) {
                     try {
@@ -248,8 +288,21 @@ class DlnaDiscoveryService {
                                     if (device != null) {
                                         val dedupeKey = "${device.ipAddress}|${device.controlUrl}"
                                         if (emittedKeys.add(dedupeKey)) {
+                                            foundCounter.incrementAndGet()
+                                            ObservabilityLogger.logEvent(
+                                                event = "dlna_device_found",
+                                                phase = "cast",
+                                                correlationId = scanCorrelationId,
+                                                meta = mapOf(
+                                                    "host" to device.ipAddress,
+                                                    "model" to device.modelName,
+                                                    "hasRenderingControl" to (device.renderingControlUrl != null)
+                                                )
+                                            )
                                             onDeviceDiscovered(device)
                                         }
+                                    } else {
+                                        rejectedCounter.incrementAndGet()
                                     }
                                 } finally {
                                     pendingFetches.decrementAndGet()
@@ -287,6 +340,16 @@ class DlnaDiscoveryService {
                 } catch (_: Exception) {
                 }
                 fetchExecutor.shutdown()
+                ObservabilityLogger.endTimer(
+                    key = "dlna_scan",
+                    event = "dlna_scan_complete",
+                    phase = "cast",
+                    meta = mapOf(
+                        "found" to foundCounter.get(),
+                        "rejected" to rejectedCounter.get(),
+                        "multicastLockHeld" to (multicastLock != null)
+                    )
+                )
                 onScanComplete?.invoke()
             }
         }, "mk21-ssdp-scan").start()
@@ -323,8 +386,32 @@ class DlnaDiscoveryService {
     private fun fetchDeviceDescriptionSync(descUrl: String, ip: String): DLNADevice? {
         // LOCATION vem de um dispositivo não confiável: só aceita http na LAN, no IP de quem respondeu.
         if (!CastNetworkPolicy.isTrustedSsdpLocation(descUrl, ip)) {
-            Log.w(TAG, "LOCATION rejeitado (fora da rede local ou diferente de quem respondeu): $descUrl")
-            return null
+            // TVs com duas interfaces (Wi-Fi + Ethernet) anunciam o IP da outra interface: o LOCATION
+            // continua sendo um IPv4 privado e o controlURL precisa ficar no mesmo host (checado depois).
+            if (CastNetworkPolicy.isTrustedSsdpLocation(descUrl, ip, strictSource = false)) {
+                ObservabilityLogger.logEvent(
+                    event = "dlna_location_relaxed",
+                    phase = "cast",
+                    severity = ObservabilityLogger.Severity.WARN,
+                    meta = mapOf(
+                        "responderHost" to ip,
+                        "descHost" to com.example.utils.LogSanitizer.extractSafeHost(descUrl)
+                    )
+                )
+            } else {
+                Log.w(TAG, "LOCATION rejeitado (fora da rede local ou diferente de quem respondeu): $descUrl")
+                ObservabilityLogger.logEvent(
+                    event = "dlna_device_rejected",
+                    phase = "cast",
+                    severity = ObservabilityLogger.Severity.WARN,
+                    meta = mapOf(
+                        "reason" to "untrusted_location",
+                        "host" to ip,
+                        "descHost" to com.example.utils.LogSanitizer.extractSafeHost(descUrl)
+                    )
+                )
+                return null
+            }
         }
         var conn: HttpURLConnection? = null
         return try {
