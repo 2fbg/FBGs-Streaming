@@ -2147,8 +2147,13 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                             response = res
                             break
                         } else {
+                            val statusCode = res.code
                             res.close()
-                            lastException = Exception("Servidor respondeu com código: ${res.code}")
+                            if (statusCode == 429) {
+                                lastException = Exception("Servidor limitou requisições temporariamente (HTTP 429). Aguarde alguns segundos antes de tentar novamente.")
+                                break
+                            }
+                            lastException = Exception("Servidor respondeu com código: $statusCode")
                         }
                     } catch (e: Exception) {
                         lastException = e
@@ -2227,7 +2232,11 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                         response = res
                         break
                     } else {
+                        val statusCode = res.code
                         res.close()
+                        if (statusCode == 429) {
+                            break
+                        }
                     }
                 } catch (ignored: Exception) { }
             }

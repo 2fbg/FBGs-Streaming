@@ -614,3 +614,19 @@ test('Fase 2, Speed Test & 100% Font Size regression checks on app-legacy.js and
   assert.ok(cssSrc.includes('.omnisearch-sources-pill'));
 });
 
+test('Logs & Playback resilience: HTTP 429 friendly error, buffering cancel/gen lock, and versioned devlogs cleanup', () => {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const legacySrc = fs.readFileSync(path.join(__dirname, '../mk21-tv/src/legacy/app-legacy.js'), 'utf8');
+
+  assert.match(
+    formatFriendlyLoadError(new Error('HTTP 429')),
+    /HTTP 429|limitou requisições/i
+  );
+
+  assert.ok(legacySrc.includes("const MK21_DEVLOGS_VERSION_KEY = 'mk21_devlogs_version_v1';"));
+  assert.ok(legacySrc.includes('function mk21CloseBufferingObs('));
+  assert.ok(legacySrc.includes('let mk21FallbackHandledGen = 0;'));
+  assert.ok(legacySrc.includes('const mk21BgLastSyncAttemptByServer = Object.create(null);'));
+  assert.ok(legacySrc.includes('if (res.status === 429)'));
+});

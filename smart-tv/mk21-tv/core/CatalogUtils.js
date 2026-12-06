@@ -306,6 +306,9 @@ function formatFriendlyLoadError(err) {
   if (/unexpected token\s*<?\s*in json|json\.parse/i.test(msg)) {
     return 'O servidor respondeu em formato HTML inválido em vez de JSON/M3U.';
   }
+  if (/\b429\b|rate[- ]?limit|limite de requisi/i.test(msg)) {
+    return 'Servidor limitou requisições temporariamente (HTTP 429). Aguarde alguns segundos antes de tentar novamente.';
+  }
   if (/página html em vez de/i.test(msg)) {
     return msg;
   }

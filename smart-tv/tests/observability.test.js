@@ -155,3 +155,47 @@ test('observability: circular buffer limit, TRACE expiration (30-60 min), and no
   resilient.setLevel('OFF');
   assert.equal(resilient.logEvent('player_open', { severity: 'INFO' }), null);
 });
+
+test('observability: filters stale version records, deduplicates setScreen & first_interaction_ready, supports cancelTimer, and gates speedtest probes to DIAGNOSTICO', () => {
+  const storage = createMemoryStorage();
+  storage.setItem('mk21_obs_jsonl_v1', [
+    JSON.stringify({ schemaVersion: 1, version: '3.0.5', event: 'legacy_event' }),
+    JSON.stringify({ schemaVersion: 1, version: '3.0.9', event: 'current_event' }),
+  ].join('\n'));
+
+  const logger = tvObs.createLogger({ storage, platform: 'webos', version: '3.0.9', build: 310 });
+  assert.deepEqual(logger.getEvents().map((e) => e.event), ['current_event']);
+
+  // setScreen ignores identical screen transitions
+  logger.setScreen('live');
+  logger.setScreen('live');
+  const screenEnters = logger.getEvents().filter((e) => e.event === 'screen_enter');
+  assert.equal(screenEnters.length, 1);
+
+  // cancelTimer clears pending timer without logging end event
+  logger.startTimer('player_buffer');
+  assert.equal(logger.hasActiveTimer('player_buffer'), true);
+  logger.cancelTimer('player_buffer');
+  assert.equal(logger.hasActiveTimer('player_buffer'), false);
+
+  // High-frequency speedtest probe URLs stay hidden in NORMAL level
+  assert.equal(
+    logger.logNetwork({ url: 'https://ipv4-c001.1.oca.nflxvideo.net/speedtest/range/0-100', method: 'GET', status: 200, durationMs: 25 }),
+    null
+  );
+  logger.setLevel('DIAGNOSTICO');
+  assert.ok(
+    logger.logNetwork({ url: 'https://api.fast.com/netflix/speedtest/v2', method: 'GET', status: 200, durationMs: 30 }) !== null
+  );
+  logger.setLevel('NORMAL');
+
+  // Auto-hook load listener shares markFirstInteraction dedup guard across click/keydown/load
+  const fs = require('node:fs');
+  const tvObsSrc = fs.readFileSync(new URL('../mk21-tv/observability.js', import.meta.url), 'utf8');
+  const webObsSrc = fs.readFileSync(new URL('../../js/observability.js', import.meta.url), 'utf8');
+  assert.equal(tvObsSrc.match(/logEvent\('first_interaction_ready'/g).length, 1);
+  assert.equal(webObsSrc.match(/logEvent\('first_interaction_ready'/g).length, 1);
+});
+
+
+

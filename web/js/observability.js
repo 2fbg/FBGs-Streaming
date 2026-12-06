@@ -221,18 +221,27 @@
         var raw = storage.getItem(STORAGE_KEY_LOGS);
         if (raw && typeof raw === 'string') {
           var lines = raw.split('\n');
+          var droppedStaleVersion = false;
           for (var i = 0; i < lines.length; i++) {
             var line = lines[i].trim();
             if (!line) continue;
             try {
               var parsed = JSON.parse(line);
               if (parsed && typeof parsed === 'object') {
+                // Evita misturar eventos JSONL de versões anteriores do app no mesmo dump
+                if (parsed.version && String(parsed.version) !== version) {
+                  droppedStaleVersion = true;
+                  continue;
+                }
                 buffer.push(parsed);
               }
             } catch (_) {}
           }
           if (buffer.length > maxMemory) {
             buffer = buffer.slice(buffer.length - maxMemory);
+          }
+          if (droppedStaleVersion) {
+            dirty = true;
           }
         }
       } catch (_) {}
@@ -408,11 +417,20 @@
     function setScreen(screenName) {
       var prev = currentScreen;
       var next = String(screenName || 'unknown');
-      if (prev && prev !== next) {
+      if (prev === next) return;
+      if (prev) {
         logEvent('screen_leave', { screen: prev, phase: 'navigation', meta: { to: next } });
       }
       currentScreen = next;
       logEvent('screen_enter', { screen: next, phase: 'navigation', meta: { from: prev } });
+    }
+
+    function hasActiveTimer(key) {
+      return Object.prototype.hasOwnProperty.call(activeTimers, key);
+    }
+
+    function cancelTimer(key) {
+      delete activeTimers[key];
     }
 
     function startTimer(key, correlationId) {
@@ -432,11 +450,20 @@
       return logEvent(eventName, merged);
     }
 
+    function isHighFrequencyProbeHost(host) {
+      if (!host) return false;
+      var lower = String(host).toLowerCase();
+      return lower === 'api.fast.com' ||
+        lower.indexOf('nflxvideo.net') !== -1 ||
+        lower === 'speed.cloudflare.com';
+    }
+
     function logNetwork(info) {
       var data = info || {};
       var isError = Boolean(data.error) || (typeof data.status === 'number' && data.status >= 400);
+      var safeHost = extractSafeHost(data.url || data.host || '');
       var meta = {
-        host: extractSafeHost(data.url || data.host || ''),
+        host: safeHost,
         method: String(data.method || 'GET').toUpperCase(),
         status: typeof data.status === 'number' ? data.status : 0
       };
@@ -446,9 +473,11 @@
       if (data.error) {
         meta.error = redactString(String(data.error));
       }
+      var minLevel = data.minLevel || (!isError && isHighFrequencyProbeHost(safeHost) ? 'DIAGNOSTICO' : undefined);
       return logEvent(isError ? 'network_error' : 'network_request', {
         phase: 'network',
         severity: isError ? 'WARN' : 'INFO',
+        minLevel: minLevel,
         durationMs: data.durationMs,
         correlationId: data.correlationId || generateAnonymousId('net'),
         meta: meta
@@ -571,6 +600,13 @@
       if (!globalObj || !globalObj.addEventListener) return;
       logEvent('process_start', { phase: 'boot', severity: 'INFO', screen: 'boot' });
 
+      var firstInteractionLogged = false;
+      var markFirstInteraction = function () {
+        if (firstInteractionLogged) return;
+        firstInteractionLogged = true;
+        logEvent('first_interaction_ready', { phase: 'boot', severity: 'INFO' });
+      };
+
       if (globalObj.document) {
         if (globalObj.document.readyState === 'interactive' || globalObj.document.readyState === 'complete') {
           logEvent('dom_content_loaded', { phase: 'boot', severity: 'INFO' });
@@ -579,13 +615,6 @@
             logEvent('dom_content_loaded', { phase: 'boot', severity: 'INFO' });
           }, { once: true });
         }
-
-        var firstInteractionLogged = false;
-        var markFirstInteraction = function () {
-          if (firstInteractionLogged) return;
-          firstInteractionLogged = true;
-          logEvent('first_interaction_ready', { phase: 'boot', severity: 'INFO' });
-        };
 
         globalObj.document.addEventListener('click', function (ev) {
           markFirstInteraction();
@@ -629,9 +658,7 @@
 
       globalObj.addEventListener('load', function () {
         logEvent('window_loaded', { phase: 'boot', severity: 'INFO' });
-        setTimeout(function () {
-          logEvent('first_interaction_ready', { phase: 'boot', severity: 'INFO', minLevel: 'NORMAL' });
-        }, 0);
+        setTimeout(markFirstInteraction, 0);
       }, { once: true });
 
       globalObj.addEventListener('error', function (ev) {
@@ -712,6 +739,8 @@
       enableTemporaryTrace: enableTemporaryTrace,
       setVersionInfo: setVersionInfo,
       setScreen: setScreen,
+      hasActiveTimer: hasActiveTimer,
+      cancelTimer: cancelTimer,
       startTimer: startTimer,
       endTimer: endTimer,
       logEvent: logEvent,

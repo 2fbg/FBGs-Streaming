@@ -67,8 +67,50 @@ const mk21PlayerState = {
 };
 let mk21SpeedTestRunning = false;
 let mk21CurrentPlaybackMode = 'idle';
+let mk21PlayGeneration = 0;
+let mk21FallbackHandledGen = 0;
+let mk21PlayerBufferingObsActive = false;
+let mk21FirstFrameLoggedForSrc = '';
+let mk21SuspendAutoPlay = false;
+const mk21BgLastSyncAttemptByServer = Object.create(null);
+let mk21LastBackKeyAt = 0;
 const MK21_INDEX_BATCH_SIZE = 80;
 const MK21_INDEX_PLAYBACK_DELAY_MS = 1200;
+
+function mk21ResolveMediaContentType(item) {
+  const src = item || (typeof activeItem !== 'undefined' ? activeItem : null);
+  const raw = String((src && (src.contentType || src.type)) || '').toUpperCase();
+  if (raw === 'LIVE' || raw === 'MOVIE' || raw === 'SERIES') return raw;
+  const tab = String((typeof currentContentType !== 'undefined' && currentContentType) || '').toUpperCase();
+  if (tab === 'MOVIE' || tab === 'SERIES') return tab;
+  return 'LIVE';
+}
+
+function mk21CloseBufferingObs(endWithEvent, itemForMeta, urlForMeta) {
+  const hasTimer = Boolean(window.MK21Observability && typeof window.MK21Observability.hasActiveTimer === 'function' && window.MK21Observability.hasActiveTimer('player_buffer'));
+  if (!mk21PlayerBufferingObsActive && !hasTimer) {
+    mk21PlayerBufferingObsActive = false;
+    return;
+  }
+  mk21PlayerBufferingObsActive = false;
+  try {
+    if (!window.MK21Observability) return;
+    const targetItem = itemForMeta || (typeof activeItem !== 'undefined' ? activeItem : null);
+    const targetUrl = urlForMeta || (targetItem && targetItem.url) || '';
+    if (endWithEvent && hasTimer) {
+      window.MK21Observability.endTimer('player_buffer', 'player_buffering_end', {
+        phase: 'player',
+        severity: 'INFO',
+        meta: {
+          contentType: mk21ResolveMediaContentType(targetItem),
+          host: CatalogUtils.extractSafeHost(targetUrl)
+        }
+      });
+    } else if (typeof window.MK21Observability.cancelTimer === 'function') {
+      window.MK21Observability.cancelTimer('player_buffer');
+    }
+  } catch (_) {}
+}
 
 function mk21IsWebOsDevice() {
   return /Web0S|SmartTV/i.test((typeof navigator !== 'undefined' && navigator.userAgent) ? navigator.userAgent : '');
@@ -155,13 +197,32 @@ let mk21FactoryAudioTracks = [];
       if (typeof updateVodProgressTimeline === 'function') updateVodProgressTimeline();
     },
     onError: function (payload, fatal) {
+      const msg = (payload && (payload.message || payload.code)) || 'erro desconhecido';
       if (fatal) {
         mk21PlayerState.isBuffering = false;
         mk21PlayerState.isPlaying = false;
+        mk21CloseBufferingObs(false);
       }
-      const msg = (payload && (payload.message || payload.code)) || 'erro desconhecido';
+      try {
+        if (window.MK21Observability) {
+          window.MK21Observability.logEvent('player_error', {
+            phase: 'player',
+            severity: fatal ? 'ERROR' : 'WARN',
+            message: String(msg),
+            meta: {
+              code: (payload && payload.code) || 0,
+              fatal: Boolean(fatal),
+              contentType: mk21ResolveMediaContentType(typeof activeItem !== 'undefined' ? activeItem : null),
+              playbackMode: mk21CurrentPlaybackMode || 'factory',
+              host: CatalogUtils.extractSafeHost((typeof activeItem !== 'undefined' && activeItem && activeItem.url) || '')
+            }
+          });
+        }
+      } catch (_) {}
       addDevLog('[Player Engine] Erro da factory: ' + msg, fatal ? 'error' : 'warn');
-      if (fatal) triggerAutoReconnect('Erro do player (factory)');
+      if (fatal && typeof AppState !== 'undefined' && AppState.isLoggedIn && currentContentType !== 'SETTINGS' && currentContentType !== 'GUIDE') {
+        triggerAutoReconnect('Erro do player (factory)');
+      }
     },
     onEngineFlag: function (info) {
       addDevLog('[Player Engine] Flag remota: ' + (info && info.engine) + ' -> ' + (info && info.reason), 'info');
@@ -692,9 +753,11 @@ async function createCatalogIndexWriter(serverId, serverBaseUrl) {
   let pending = Promise.resolve();
   let inFlightBatches = 0;
   let position = 0;
+  let batchIndex = 0;
   const flush = () => {
     if (!batch.length) return;
     const toWrite = batch;
+    const batchNum = ++batchIndex;
     batch = [];
     inFlightBatches++;
     pending = pending.then(async () => {
@@ -740,11 +803,13 @@ async function createCatalogIndexWriter(serverId, serverBaseUrl) {
           try {
             if (window.MK21Observability) {
               const dur = ((typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now()) - batchStart;
+              const isMilestone = batchNum === 1 || batchNum % 50 === 0;
               window.MK21Observability.logEvent('playlist_batch_committed', {
                 phase: 'catalog',
                 severity: 'INFO',
+                minLevel: isMilestone ? 'NORMAL' : 'DIAGNOSTICO',
                 durationMs: Math.max(0, dur),
-                meta: { batchSize: batchLen, totalIndexed: position }
+                meta: { batch: batchNum, batchSize: batchLen, totalIndexed: position }
               });
             }
           } catch (_) {}
@@ -1707,6 +1772,7 @@ function loadLastChannelMeta() {
 }
 
 function resumeLastChannelIfPossible() {
+  if (!AppState.isLoggedIn || currentContentType === 'SETTINGS' || currentContentType === 'GUIDE') return false;
   const meta = loadLastChannelMeta();
   const livePool = (allCatalog && allCatalog.LIVE) ? allCatalog.LIVE : [];
   let toPlay = null;
@@ -1719,6 +1785,9 @@ function resumeLastChannelIfPossible() {
   }
 
   if (toPlay) {
+    if (activeItem && activeItem.url === toPlay.url && (mk21PlayerState.isPlaying || mk21PlayerState.isBuffering)) {
+      return true;
+    }
     currentContentType = 'LIVE';
     try {
       ['tabLive', 'tabMovies', 'tabSeries', 'tabContinue', 'tabFavs', 'tabGuide', 'tabSettings'].forEach(t => {
@@ -2369,6 +2438,7 @@ async function fetchXtreamJsonCatalog(baseUrl, user, pass, signal, onItem, onPro
         const httpErr = new Error('HTTP ' + res.status + (isHtml ? ' (página HTML em vez de JSON)' : ''));
         httpErr.status = res.status;
         httpErr.isHtmlResponse = isHtml;
+        if (res.status === 429) httpErr.isRateLimited = true;
         throw httpErr;
       }
       const parsed = CatalogUtils.parseSafeJsonResponse(rawText, res.status);
@@ -2596,7 +2666,7 @@ async function streamPlaylistContent(url, signal, onItem, onProgress, options) {
       return;
     } catch (apiErr) {
       if (apiErr && apiErr.name === 'AbortError' && signal && signal.aborted) throw apiErr;
-      if (apiErr && apiErr.isAuthError) throw apiErr;
+      if (apiErr && (apiErr.isAuthError || apiErr.status === 429 || apiErr.isRateLimited)) throw apiErr;
       lastErr = apiErr;
       const reason = (apiErr && apiErr.message) ? apiErr.message : String(apiErr);
       attemptSummaries.push(safeHost + ' JSON: ' + reason);
@@ -2649,6 +2719,14 @@ async function streamPlaylistContent(url, signal, onItem, onProgress, options) {
         throw authErr;
       }
 
+      if (res.status === 429) {
+        const rateErr = new Error('HTTP 429');
+        rateErr.status = 429;
+        rateErr.isRateLimited = true;
+        addDevLog('[Rede] ' + attemptHost + ' -> HTTP 429 (limite de requisições); abortando tentativas extras neste servidor · ' + CatalogUtils.formatDurationPtBr(ttfbMs), 'warn');
+        throw rateErr;
+      }
+
       if (!res.ok) {
         let isHtmlError = CatalogUtils.detectHtmlPayload('', contentType);
         if (!isHtmlError) {
@@ -2664,6 +2742,9 @@ async function streamPlaylistContent(url, signal, onItem, onProgress, options) {
         addDevLog('[Rede] ' + attemptHost + ' -> ' + statusDetail + ' · ' + CatalogUtils.formatDurationPtBr(ttfbMs), 'warn');
         attemptSummaries.push(attemptHost + ' ' + statusDetail);
         lastErr = httpErr;
+        if (i < candidateUrls.length - 1 && (!signal || !signal.aborted)) {
+          await new Promise(r => setTimeout(r, 450));
+        }
         continue;
       }
 
@@ -2962,7 +3043,8 @@ async function loadServer(forceRefresh = false, options = {}) {
       renderCategoriesList();
       selectCategory('ALL');
       if (!isOnDemandIndexedType(currentContentType)) {
-        renderItemsList();
+        mk21SuspendAutoPlay = true;
+        try { renderItemsList(); } finally { mk21SuspendAutoPlay = false; }
       }
 
       const lastSync = getServerLastSyncTs(srv.id) || (cached._updatedAt || 0);
@@ -3926,8 +4008,8 @@ function renderItemsList(preserveScroll) {
     setTimeout(() => mk21UpdateVisualScrollbarFor(ul), 60);
   }
 
-  // Não inicia reprodução automática durante busca para não roubar foco ou mudar canal
-  if (!activeItem && currentContentType === 'LIVE' && currentFilteredItems.length > 0 && !query) {
+  // Não inicia reprodução automática durante busca, configurações ou troca inicial de cache (que chama resumeLastChannelIfPossible)
+  if (!activeItem && !mk21SuspendAutoPlay && AppState.isLoggedIn && currentContentType === 'LIVE' && currentFilteredItems.length > 0 && !query) {
     playStream(currentFilteredItems[0]);
   }
 }
@@ -5291,6 +5373,7 @@ function mk21IsRecentlyUnhealthy(url) {
 }
 
 function triggerAutoReconnect(cause) {
+  if (!AppState.isLoggedIn || currentContentType === 'SETTINGS' || currentContentType === 'GUIDE') return;
   if (mk21SpeedTestRunning || isAutoReconnecting || !activeItem) return;
   isAutoReconnecting = true;
   autoReconnectAttempts++;
@@ -5335,7 +5418,7 @@ function triggerAutoReconnect(cause) {
   }
   autoReconnectTimer = setTimeout(() => {
     autoReconnectTimer = null;
-    if (!activeItem || activeItem.url !== scheduledItemUrl) {
+    if (!AppState.isLoggedIn || currentContentType === 'SETTINGS' || currentContentType === 'GUIDE' || !activeItem || activeItem.url !== scheduledItemUrl) {
       isAutoReconnecting = false;
       return;
     }
@@ -5354,10 +5437,10 @@ function triggerAutoReconnect(cause) {
       try {
         hlsInstance.recoverMediaError();
       } catch (e) {
-        if (typeof playStream === 'function') playStream(activeItem);
+        if (typeof playStream === 'function') playStream(activeItem, null, { forceReload: true });
       }
     } else {
-      if (typeof playStream === 'function') playStream(activeItem);
+      if (typeof playStream === 'function') playStream(activeItem, null, { forceReload: true });
     }
     isAutoReconnecting = false;
   }, delay);
@@ -5403,21 +5486,23 @@ function startStallWatchdog(streamKey) {
     // 2.6.0: waiting/stalled acontecem normalmente na troca de segmento do HLS.
     // Antes, dois eventos seguidos somavam 4 e derrubavam o canal para reconexão
     // a cada engasgo — o que aparecia como player "travando sem parar".
-    let mk21IsBuffering = false;
-    let mk21FirstFrameLoggedForSrc = '';
     const marcarEngasgo = () => {
+      if (!activeItem || !AppState.isLoggedIn || currentContentType === 'SETTINGS' || currentContentType === 'GUIDE') return;
       lastStallSignalAt = Date.now();
       mk21PlayerState.isBuffering = true;
       if (stallCount < 1) stallCount = 1;
-      if (!mk21IsBuffering) {
-        mk21IsBuffering = true;
+      if (!mk21PlayerBufferingObsActive) {
+        mk21PlayerBufferingObsActive = true;
         try {
           if (window.MK21Observability) {
             window.MK21Observability.startTimer('player_buffer');
             window.MK21Observability.logEvent('player_buffering_start', {
               phase: 'player',
               severity: 'INFO',
-              meta: { contentType: currentContentType }
+              meta: {
+                contentType: mk21ResolveMediaContentType(activeItem),
+                host: CatalogUtils.extractSafeHost(video.currentSrc || video.src || activeItem.url || '')
+              }
             });
           }
         } catch (_) {}
@@ -5429,10 +5514,12 @@ function startStallWatchdog(streamKey) {
     video.addEventListener('pause', () => {
       mk21PlayerState.isBuffering = false;
       mk21PlayerState.isPlaying = false;
+      mk21CloseBufferingObs(false, activeItem, video.currentSrc || video.src || '');
     });
     video.addEventListener('ended', () => {
       mk21PlayerState.isBuffering = false;
       mk21PlayerState.isPlaying = false;
+      mk21CloseBufferingObs(false, activeItem, video.currentSrc || video.src || '');
     });
     video.addEventListener('playing', () => {
       mk21PlayerState.isBuffering = false;
@@ -5445,20 +5532,18 @@ function startStallWatchdog(streamKey) {
       hidePlayerReconnectBadge();
       try {
         if (window.MK21Observability) {
-          if (mk21IsBuffering) {
-            mk21IsBuffering = false;
-            window.MK21Observability.endTimer('player_buffer', 'player_buffering_end', {
-              phase: 'player',
-              severity: 'INFO'
-            });
-          }
-          const srcKey = (activeItem && activeItem.name) || video.currentSrc || 'stream';
+          mk21CloseBufferingObs(true, activeItem, video.currentSrc || video.src || '');
+          const srcKey = ((activeItem && activeItem.url) || video.currentSrc || 'stream') + '|' + mk21CurrentPlaybackMode;
           if (mk21FirstFrameLoggedForSrc !== srcKey) {
             mk21FirstFrameLoggedForSrc = srcKey;
             window.MK21Observability.logEvent('player_first_frame', {
               phase: 'player',
               severity: 'INFO',
-              meta: { contentType: currentContentType }
+              meta: {
+                contentType: mk21ResolveMediaContentType(activeItem),
+                playbackMode: mk21CurrentPlaybackMode || 'native',
+                host: CatalogUtils.extractSafeHost(video.currentSrc || video.src || (activeItem && activeItem.url) || '')
+              }
             });
           }
         }
@@ -5469,22 +5554,34 @@ function startStallWatchdog(streamKey) {
     });
     video.addEventListener('error', (e) => {
       if (!video.currentSrc && !video.src) return; // troca de canal, não erro
+      const failedUrl = video.currentSrc || video.src || (activeItem && activeItem.url) || '';
       mk21PlayerState.isBuffering = false;
       mk21PlayerState.isPlaying = false;
+      mk21CloseBufferingObs(false, activeItem, failedUrl);
       console.warn('[SmartPlayer] Erro nativo no vídeo:', e);
       try {
         if (window.MK21Observability) {
+          const mediaErrMsg = (video.error && video.error.message) ? String(video.error.message) : '';
           window.MK21Observability.logEvent('player_error', {
             phase: 'player',
             severity: 'ERROR',
-            meta: { code: (video.error && video.error.code) || 0, contentType: currentContentType }
+            message: mediaErrMsg || undefined,
+            meta: {
+              code: (video.error && video.error.code) || 0,
+              contentType: mk21ResolveMediaContentType(activeItem),
+              playbackMode: mk21CurrentPlaybackMode || 'native',
+              host: CatalogUtils.extractSafeHost(failedUrl)
+            }
           });
         }
       } catch (_) {}
+      if (!AppState.isLoggedIn || currentContentType === 'SETTINGS' || currentContentType === 'GUIDE') return;
       if (!isCurrentItemVod() && activeItem && !mk21SpeedTestRunning) {
+        if (mk21FallbackHandledGen === mk21PlayGeneration) return;
+        mk21FallbackHandledGen = mk21PlayGeneration;
         if (mk21CurrentPlaybackMode === 'native_webos_priority') {
           addDevLog('[Player Fallback] Decodificador nativo falhou no webOS. Acionando fallback secundário...', 'warn');
-          if (fallbackToMpegts(activeItem, video.currentSrc || video.src || activeItem.url)) return;
+          if (fallbackToMpegts(activeItem, failedUrl)) return;
           if (fallbackToHls(activeItem)) return;
         } else if (mk21CurrentPlaybackMode === 'native_ts') {
           if (fallbackToHls(activeItem)) return;
@@ -5558,6 +5655,7 @@ function startStallWatchdog(streamKey) {
 let sessionDevLogs = [];
 const MAX_DEV_LOGS = 400;
 const MK21_DEVLOGS_PERSIST_KEY = 'mk21_devlogs_persist_v1';
+const MK21_DEVLOGS_VERSION_KEY = 'mk21_devlogs_version_v1';
 const MK21_SESSION_ACTIVE_KEY = 'mk21_session_active_v1';
 const MK21_LAST_SYNC_MARKER_KEY = 'mk21_last_active_sync_v1';
 let mk21DevLogsPaused = false;
@@ -5592,6 +5690,7 @@ function mk21PersistDevLogsNow() {
   try {
     const serialized = CatalogUtils.serializePersistedDevLogs(sessionDevLogs, 180, 48000);
     localStorage.setItem(MK21_DEVLOGS_PERSIST_KEY, serialized);
+    localStorage.setItem(MK21_DEVLOGS_VERSION_KEY, String(CURRENT_APP_VERSION));
   } catch (e) {}
 }
 
@@ -5613,6 +5712,13 @@ function mk21RestorePersistedDevLogs() {
   let hadUncleanExit = false;
   let lastSyncMarker = '';
   try {
+    const savedVer = localStorage.getItem(MK21_DEVLOGS_VERSION_KEY);
+    const currentVer = String(CURRENT_APP_VERSION);
+    if (savedVer && savedVer !== currentVer) {
+      localStorage.removeItem(MK21_DEVLOGS_PERSIST_KEY);
+      localStorage.removeItem(MK21_SESSION_ACTIVE_KEY);
+    }
+    localStorage.setItem(MK21_DEVLOGS_VERSION_KEY, currentVer);
     hadUncleanExit = localStorage.getItem(MK21_SESSION_ACTIVE_KEY) === '1';
     lastSyncMarker = localStorage.getItem(MK21_LAST_SYNC_MARKER_KEY) || '';
     const raw = localStorage.getItem(MK21_DEVLOGS_PERSIST_KEY);
@@ -6126,9 +6232,14 @@ function safeVideoPlay(video, rethrowNonAbort = false) {
 
 function stopCurrentPlayer(abortPlayRequests = true) {
   cancelPendingAutoReconnect();
-  if (abortPlayRequests) cancelPendingChannelZap();
+  if (abortPlayRequests) {
+    cancelPendingChannelZap();
+    mk21PlayGeneration++;
+  }
   mk21PlayerState.isBuffering = false;
   mk21PlayerState.isPlaying = false;
+  mk21CloseBufferingObs(false);
+  mk21FirstFrameLoggedForSrc = '';
   mk21CurrentPlaybackMode = 'idle';
   // Fase 2: se a factory e dona da reproducao, ela precisa soltar a engine nativa
   // antes de o legado mexer no <video> (AVPlay e singleton no aparelho).
@@ -6280,11 +6391,12 @@ function isPlayInterruption(err) {
 
 // Fallback secundário MPEG-TS via MSE (mpegts.js): usado no webOS apenas se o hardware nativo falhar
 function fallbackToMpegts(item, streamUrl) {
-  if (!item || !item.url) return false;
+  if (!item || !item.url || !AppState.isLoggedIn || currentContentType === 'SETTINGS' || currentContentType === 'GUIDE') return false;
   if (!window.mpegts || !mpegts.isSupported() || mk21IsMpegtsBlocked(item.url)) return false;
   if (!mk21FallbackAllowed(item, 1)) return false;
   const video = $('tvPlayer');
   if (!video) return false;
+  const gen = mk21PlayGeneration;
   resetStallWatchdogGrace(14000);
   mk21CurrentPlaybackMode = 'mpegts_fallback';
   const targetUrl = streamUrl || item.url;
@@ -6304,6 +6416,7 @@ function fallbackToMpegts(item, streamUrl) {
     mpegtsPlayer.attachMediaElement(video);
     mpegtsPlayer.load();
     mpegtsPlayer.play().then(() => {
+      if (gen !== mk21PlayGeneration || !AppState.isLoggedIn || currentContentType === 'SETTINGS' || currentContentType === 'GUIDE') return;
       cancelPendingAutoReconnect('mpegts.js fallback reproduzindo');
       addDevLog('[Player Engine] Fallback mpegts.js reproduzindo!', 'success');
       hidePlayerReconnectBadge();
@@ -6311,11 +6424,13 @@ function fallbackToMpegts(item, streamUrl) {
       if ($('epgStatus')) $('epgStatus').textContent = '🔴 NO AR';
       updateRealResolution(item);
     }).catch(err => {
-      if (isPlayInterruption(err)) return;
+      if (gen !== mk21PlayGeneration || isPlayInterruption(err)) return;
+      if (!AppState.isLoggedIn || currentContentType === 'SETTINGS' || currentContentType === 'GUIDE') return;
       addDevLog(`[MPEGTS Fallback Error] ${err && err.message}. Tentando HLS...`, 'warn');
       if (!fallbackToHls(item)) triggerAutoReconnect('Falha mpegts fallback');
     });
     mpegtsPlayer.on(mpegts.Events.ERROR, (type, detail, info) => {
+      if (gen !== mk21PlayGeneration || !AppState.isLoggedIn || currentContentType === 'SETTINGS' || currentContentType === 'GUIDE') return;
       const rawInfoMsg = (info && (info.msg || info.reason)) || '';
       const msg = String(detail || '') + ' ' + String(rawInfoMsg);
       if (/interrupt|abort/i.test(msg)) return;
@@ -6332,10 +6447,11 @@ function fallbackToMpegts(item, streamUrl) {
 // Fallback nativo de MPEG-TS: no webOS/Tizen o pipeline de hardware costuma
 // abrir canais .ts que o mpegts.js (MSE) não consegue decodificar.
 function fallbackToNativeTs(item) {
-  if (!item || !item.url) return false;
+  if (!item || !item.url || !AppState.isLoggedIn || currentContentType === 'SETTINGS' || currentContentType === 'GUIDE') return false;
   if (!mk21FallbackAllowed(item, 1)) return false;
   const video = $('tvPlayer');
   if (!video) return false;
+  const gen = mk21PlayGeneration;
   // Concede janela limpa ao watchdog durante o cold-start do decodificador nativo de hardware
   resetStallWatchdogGrace(14000);
   mk21CurrentPlaybackMode = 'native_ts';
@@ -6355,13 +6471,15 @@ function fallbackToNativeTs(item) {
     }
     video.load();
     safeVideoPlay(video, true).then(() => {
+      if (gen !== mk21PlayGeneration || !AppState.isLoggedIn || currentContentType === 'SETTINGS' || currentContentType === 'GUIDE') return;
       cancelPendingAutoReconnect('MPEG-TS nativo reproduzindo');
       addDevLog('[Player Engine] MPEG-TS nativo reproduzindo!', 'success');
       hidePlayerReconnectBadge();
       if ($('epgStatus')) $('epgStatus').textContent = '🔴 NO AR';
       updateRealResolution(item);
     }).catch(err => {
-      if (isPlayInterruption(err)) return;
+      if (gen !== mk21PlayGeneration || isPlayInterruption(err)) return;
+      if (!AppState.isLoggedIn || currentContentType === 'SETTINGS' || currentContentType === 'GUIDE') return;
       addDevLog(`[Player Fallback] Nativo falhou (${err && err.message}). Tentando HLS...`, 'warn');
       fallbackToHls(item);
     });
@@ -6374,8 +6492,9 @@ function fallbackToNativeTs(item) {
 }
 
 function fallbackToHls(item) {
-  if (!item || !item.url) return false;
+  if (!item || !item.url || !AppState.isLoggedIn || currentContentType === 'SETTINGS' || currentContentType === 'GUIDE') return false;
   if (!mk21FallbackAllowed(item, 2)) return false;
+  const gen = mk21PlayGeneration;
   resetStallWatchdogGrace(14000);
   const hlsUrl = item.url.replace(/\.ts($|\?)/i, '.m3u8$1');
   addDevLog(`[Player Fallback] Rotacionando formato para HLS (.m3u8): ${hlsUrl}`, 'info');
@@ -6391,6 +6510,7 @@ function fallbackToHls(item) {
     hlsInstance.loadSource(hlsUrl);
     hlsInstance.attachMedia(video);
     hlsInstance.on(Hls.Events.MANIFEST_PARSED, () => {
+      if (gen !== mk21PlayGeneration || !AppState.isLoggedIn || currentContentType === 'SETTINGS' || currentContentType === 'GUIDE') return;
       addDevLog('[Player Engine] Fallback HLS reproduzindo com sucesso!', 'success');
       if (typeof mk21ApplyPlaybackQuality === 'function') mk21ApplyPlaybackQuality(hlsInstance);
       try { video.preservesPitch = true; video.playbackRate = currentPlaybackSpeed; } catch (e) {}
@@ -6401,6 +6521,7 @@ function fallbackToHls(item) {
       updateRealResolution(item);
     });
     hlsInstance.on(Hls.Events.ERROR, (e, data) => {
+      if (gen !== mk21PlayGeneration || !AppState.isLoggedIn || currentContentType === 'SETTINGS' || currentContentType === 'GUIDE') return;
       addDevLog(`[HLS Error] Tipo: ${data.type} | Detalhe: ${data.details}`, 'error');
       if (data.fatal) {
         triggerAutoReconnect('Erro HLS Fatal');
@@ -6410,12 +6531,14 @@ function fallbackToHls(item) {
     video.src = hlsUrl;
     video.load();
     safeVideoPlay(video, true).then(() => {
+      if (gen !== mk21PlayGeneration || !AppState.isLoggedIn || currentContentType === 'SETTINGS' || currentContentType === 'GUIDE') return;
       addDevLog('[Player Engine] Fallback HLS nativo reproduzindo!', 'success');
       hidePlayerReconnectBadge();
       if ($('epgStatus')) $('epgStatus').textContent = '🔴 NO AR';
       updateRealResolution(item);
     }).catch(err => {
-      if (isPlayInterruption(err)) return;
+      if (gen !== mk21PlayGeneration || isPlayInterruption(err)) return;
+      if (!AppState.isLoggedIn || currentContentType === 'SETTINGS' || currentContentType === 'GUIDE') return;
       addDevLog(`[Player Error] Falha no fallback: ${err && err.message}`, 'error');
       triggerAutoReconnect('Falha no fallback');
     });
@@ -6426,12 +6549,20 @@ function fallbackToHls(item) {
 let zappingLockPromise = Promise.resolve();
 
 // 10. PLAYER DE VÍDEO & CONTROLE DE VELOCIDADE ATÉ 4X
-function playStream(item, forcedUrl) {
+function playStream(item, forcedUrl, opts) {
   if (!item || !item.url) return;
+  const forceReload = Boolean(opts && opts.forceReload);
+  if (!forcedUrl && !forceReload && activeItem && activeItem.url === item.url && (mk21PlayerState.isPlaying || mk21PlayerState.isBuffering)) {
+    return;
+  }
 
   // Isolamento v3.0.4: qualquer novo canal aborta teste de velocidade e zapping pendente
   abortActiveSpeedTest();
   cancelPendingChannelZap();
+
+  const playGen = ++mk21PlayGeneration;
+  mk21FallbackHandledGen = 0;
+  mk21FirstFrameLoggedForSrc = '';
 
   if (playAbortController) {
     try { playAbortController.abort(); } catch (e) {}
@@ -6440,7 +6571,7 @@ function playStream(item, forcedUrl) {
   const currentSignal = playAbortController.signal;
 
   zappingLockPromise = zappingLockPromise.catch(() => {}).then(async () => {
-    if (currentSignal.aborted) return;
+    if (currentSignal.aborted || playGen !== mk21PlayGeneration) return;
     stopCurrentPlayer(false);
     mk21PlayerState.isBuffering = true;
     mk21PlayerState.isPlaying = false;
@@ -6457,7 +6588,7 @@ function playStream(item, forcedUrl) {
 
     // Microtask buffer purge to eliminate "play() interrupted by pause()" race conditions
     await new Promise(r => setTimeout(r, 20));
-    if (currentSignal.aborted) return;
+    if (currentSignal.aborted || playGen !== mk21PlayGeneration) return;
 
     activeItem = item;
     if (typeof mk21ResetSourceFailover === 'function') mk21ResetSourceFailover(item);
@@ -6550,6 +6681,7 @@ function playStream(item, forcedUrl) {
     try { video.preservesPitch = true; video.webkitPreservesPitch = true; video.playbackRate = currentPlaybackSpeed; } catch (e) {}
     video.load();
     safeVideoPlay(video, true).then(() => {
+      if (playGen !== mk21PlayGeneration || !AppState.isLoggedIn || currentContentType === 'SETTINGS' || currentContentType === 'GUIDE') return;
       cancelPendingAutoReconnect('playback nativo webOS iniciado');
       addDevLog('[Player Engine] Decodificador nativo webOS reproduzindo!', 'success');
       hidePlayerReconnectBadge();
@@ -6557,7 +6689,10 @@ function playStream(item, forcedUrl) {
       if ($('epgStatus')) $('epgStatus').textContent = '🔴 NO AR';
       updateRealResolution(item);
     }).catch(err => {
-      if (isPlayInterruption(err)) return;
+      if (playGen !== mk21PlayGeneration || isPlayInterruption(err)) return;
+      if (!AppState.isLoggedIn || currentContentType === 'SETTINGS' || currentContentType === 'GUIDE') return;
+      if (mk21FallbackHandledGen === playGen) return;
+      mk21FallbackHandledGen = playGen;
       addDevLog(`[Player Fallback] Nativo webOS falhou (${err && err.message}). Acionando fallback secundário...`, 'warn');
       if (!fallbackToMpegts(item, streamUrl)) {
         if (!fallbackToHls(item)) triggerAutoReconnect('Falha playback nativo webOS');
@@ -6571,6 +6706,7 @@ function playStream(item, forcedUrl) {
     hlsInstance.attachMedia(video);
     if ($('epgStatus')) $('epgStatus').textContent = '⏳ CARREGANDO...';
     hlsInstance.on(Hls.Events.MANIFEST_PARSED, () => {
+      if (playGen !== mk21PlayGeneration || !AppState.isLoggedIn || currentContentType === 'SETTINGS' || currentContentType === 'GUIDE') return;
       addDevLog('[Player Engine] Manifesto HLS decodificado com sucesso!', 'success');
       if (typeof mk21ApplyPlaybackQuality === 'function') mk21ApplyPlaybackQuality(hlsInstance);
       try { video.preservesPitch = true; video.webkitPreservesPitch = true; video.playbackRate = currentPlaybackSpeed; } catch (e) {}
@@ -6581,6 +6717,7 @@ function playStream(item, forcedUrl) {
       updateRealResolution(item);
     });
     hlsInstance.on(Hls.Events.ERROR, (e, data) => {
+      if (playGen !== mk21PlayGeneration || !AppState.isLoggedIn || currentContentType === 'SETTINGS' || currentContentType === 'GUIDE') return;
       addDevLog(`[HLS Error] Tipo: ${data.type} | Detalhe: ${data.details}`, 'warn');
       if (data.fatal) {
         switch (data.type) {
@@ -6617,6 +6754,7 @@ function playStream(item, forcedUrl) {
       mpegtsPlayer.attachMediaElement(video);
       mpegtsPlayer.load();
       mpegtsPlayer.play().then(() => {
+        if (playGen !== mk21PlayGeneration || !AppState.isLoggedIn || currentContentType === 'SETTINGS' || currentContentType === 'GUIDE') return;
         cancelPendingAutoReconnect('mpegts.js reproduzindo');
         addDevLog('[Player Engine] MPEG-TS reproduzindo!', 'success');
         hidePlayerReconnectBadge();
@@ -6624,11 +6762,15 @@ function playStream(item, forcedUrl) {
         if ($('epgStatus')) $('epgStatus').textContent = '🔴 NO AR';
         updateRealResolution(item);
       }).catch(err => {
-        if (isPlayInterruption(err)) return;
+        if (playGen !== mk21PlayGeneration || isPlayInterruption(err)) return;
+        if (!AppState.isLoggedIn || currentContentType === 'SETTINGS' || currentContentType === 'GUIDE') return;
+        if (mk21FallbackHandledGen === playGen) return;
+        mk21FallbackHandledGen = playGen;
         addDevLog(`[MPEGTS Error] ${err && err.message}. Tentando MPEG-TS nativo...`, 'warn');
         if (!fallbackToNativeTs(item)) fallbackToHls(item);
       });
       mpegtsPlayer.on(mpegts.Events.ERROR, (type, detail, info) => {
+        if (playGen !== mk21PlayGeneration || !AppState.isLoggedIn || currentContentType === 'SETTINGS' || currentContentType === 'GUIDE') return;
         const httpCode = info && (info.code || info.status || info.httpStatusCode);
         const rawInfoMsg = (info && (info.msg || info.reason)) || '';
         const msg = String(detail || '') + ' ' + String(rawInfoMsg);
@@ -6650,6 +6792,8 @@ function playStream(item, forcedUrl) {
           }
           addDevLog('[Player Engine] Fonte recusou o mpegts.js; usando decodificador nativo da TV.', 'warn');
         }
+        if (mk21FallbackHandledGen === playGen) return;
+        mk21FallbackHandledGen = playGen;
         if (!fallbackToNativeTs(item)) fallbackToHls(item);
       });
     } catch (eMpeg) {
@@ -6665,6 +6809,7 @@ function playStream(item, forcedUrl) {
     try { video.preservesPitch = true; video.webkitPreservesPitch = true; video.playbackRate = currentPlaybackSpeed; } catch (e) {}
     video.load();
     safeVideoPlay(video, true).then(() => {
+      if (playGen !== mk21PlayGeneration || !AppState.isLoggedIn || currentContentType === 'SETTINGS' || currentContentType === 'GUIDE') return;
       cancelPendingAutoReconnect('playback nativo iniciado');
       addDevLog('[Player Engine] Playback nativo iniciado com sucesso!', 'success');
       hidePlayerReconnectBadge();
@@ -6672,7 +6817,10 @@ function playStream(item, forcedUrl) {
       if ($('epgStatus')) $('epgStatus').textContent = '🔴 NO AR';
       updateRealResolution(item);
     }).catch(err => {
-      if (isPlayInterruption(err)) return;
+      if (playGen !== mk21PlayGeneration || isPlayInterruption(err)) return;
+      if (!AppState.isLoggedIn || currentContentType === 'SETTINGS' || currentContentType === 'GUIDE') return;
+      if (mk21FallbackHandledGen === playGen) return;
+      mk21FallbackHandledGen = playGen;
       addDevLog(`[Player Fallback] Falha no playback nativo (${err && err.message}). Tentando fallback HLS...`, 'warn');
       fallbackToHls(item);
     });
@@ -7701,6 +7849,13 @@ function switchContentType(type) {
   if ($(activeTabId)) $(activeTabId).classList.add('active');
 
   if (type === 'GUIDE') {
+    cancelPendingAutoReconnect('aba GUIDE');
+    mk21PlayGeneration++;
+    mk21CloseBufferingObs(false);
+    try { const v = $('tvPlayer'); if (v && !v.paused) v.pause(); } catch (e) {}
+    if (window.FBG2PlayerService && window.FBG2PlayerService.isActive()) {
+      try { window.FBG2PlayerService.pause(); } catch (e) {}
+    }
     $('sectionUnified').classList.add('hidden');
     $('sectionSettings').classList.add('hidden');
     mk21OpenGuide();
@@ -7708,6 +7863,13 @@ function switchContentType(type) {
   }
 
   if (type === 'SETTINGS') {
+    cancelPendingAutoReconnect('aba SETTINGS');
+    mk21PlayGeneration++;
+    mk21CloseBufferingObs(false);
+    try { const v = $('tvPlayer'); if (v && !v.paused) v.pause(); } catch (e) {}
+    if (window.FBG2PlayerService && window.FBG2PlayerService.isActive()) {
+      try { window.FBG2PlayerService.pause(); } catch (e) {}
+    }
     $('sectionUnified').classList.add('hidden');
     $('sectionGuide').classList.add('hidden');
     $('sectionSettings').classList.remove('hidden');
@@ -9441,6 +9603,12 @@ async function runSingleServerSyncInBackground(idx, triggerBtn) {
   if (mk21SpeedTestRunning) return false;
   const srv = SERVERS[idx];
   if (!srv) return false;
+  if (!triggerBtn && srv.id) {
+    const nowAttempt = Date.now();
+    const lastAttempt = mk21BgLastSyncAttemptByServer[srv.id] || 0;
+    if (nowAttempt - lastAttempt < 60000) return false;
+    mk21BgLastSyncAttemptByServer[srv.id] = nowAttempt;
+  }
   if (idx === currentServerIndex) {
     if (triggerBtn) triggerBtn.textContent = '⏳ Sync...';
     showChannelBanner('🔄 Sincronizando fonte ativa (' + cleanServerName(srv.name) + ')...');
@@ -10678,6 +10846,7 @@ function mk21ExitApp() {
 
 // Decide o que o Voltar faz: modal -> busca -> tela cheia -> tela anterior/inicial -> sair
 function mk21HandleBack() {
+  mk21LastBackKeyAt = Date.now();
   const hud = $('hudLoadingOverlay');
   if (hud && !hud.classList.contains('hidden')) {
     if (activePlaylistController) { try { activePlaylistController.abort(); } catch (e) {} }
@@ -10755,6 +10924,10 @@ function mk21ArmBackHistory() {
 if (typeof window !== 'undefined') {
   window.addEventListener('popstate', function () {
     if (mk21ExitArmed) return;
+    if (Date.now() - mk21LastBackKeyAt < 300) {
+      mk21ArmBackHistory();
+      return;
+    }
     mk21HandleBack();
     mk21ArmBackHistory();
   });
@@ -10852,7 +11025,7 @@ document.addEventListener('keydown', function (e) {
       mk21ScrollModeEl.scrollTop += 96;
       if (typeof mk21UpdateVisualScrollbarFor === 'function') mk21UpdateVisualScrollbarFor(mk21ScrollModeEl);
       return;
-    } else if (k === 13 || key === 'Enter' || k === 461 || k === 10009 || k === 27 || key === 'Escape' || key === 'Back') {
+    } else if (k === 13 || key === 'Enter' || k === 461 || k === 10009 || k === 27 || key === 'Escape' || key === 'Back' || key === 'GoBack') {
       e.preventDefault();
       e.stopPropagation();
       mk21ToggleScrollMode(mk21ScrollModeEl, false);
@@ -10863,7 +11036,7 @@ document.addEventListener('keydown', function (e) {
   // TECLADO VIRTUAL (D-pad) — tem prioridade sobre tudo: quando está aberto,
   // as setas movem a seleção das teclas e o OK confirma a tecla focada.
   if (typeof mk21Osk !== 'undefined' && mk21Osk.open) {
-    if (k === 461 || k === 10009 || k === 27 || key === 'Escape' || key === 'Back') {
+    if (k === 461 || k === 10009 || k === 27 || key === 'Escape' || key === 'Back' || key === 'GoBack') {
       e.preventDefault();
       e.stopPropagation();
       mk21CloseOsk(false);
@@ -10884,7 +11057,7 @@ document.addEventListener('keydown', function (e) {
     const isGuideSearchFocused = !!(focusedEl && focusedEl.id === 'inputGuideSearch');
     const isGuideToolbarBtn = !!(focusedEl && focusedEl.closest && focusedEl.closest('.guide-toolbar') && focusedEl.tagName === 'BUTTON');
 
-    if (k === 461 || k === 10009 || k === 27 || key === 'Escape' || key === 'Back') {
+    if (k === 461 || k === 10009 || k === 27 || key === 'Escape' || key === 'Back' || key === 'GoBack') {
       e.preventDefault();
       e.stopPropagation();
       if (isGuideSearchFocused) {
@@ -10963,8 +11136,8 @@ document.addEventListener('keydown', function (e) {
         firstElement.focus();
       }
 
-      // Interceptação de Voltar / Back (webOS 461, Tizen 10009, Escape 27, Backspace 8)
-      if (k === 461 || k === 10009 || k === 27 || key === 'Escape' || key === 'Back') {
+      // Interceptação de Voltar / Back (webOS 461, Tizen 10009, Escape 27, GoBack)
+      if (k === 461 || k === 10009 || k === 27 || key === 'Escape' || key === 'Back' || key === 'GoBack') {
         e.preventDefault();
         e.stopPropagation();
         mk21CloseModalWithFocus(activeModal);
@@ -11547,7 +11720,9 @@ window.addEventListener('load', () => {
 
   try {
     initDevLogs();
-    addDevLog('[App] MK21 Play v' + CURRENT_APP_VERSION + ' inicializado', 'success');
+    const bootDateLabel = new Date().toLocaleDateString('pt-BR');
+    const bootTimeLabel = new Date().toLocaleTimeString('pt-BR', { hour12: false });
+    addDevLog('[App] MK21 Play v' + CURRENT_APP_VERSION + ' inicializado em ' + bootDateLabel + ' ' + bootTimeLabel, 'success');
     mk21MarkSessionStart();
     mk21LogHeapUsage('boot');
   } catch (e) {}
@@ -11898,6 +12073,9 @@ function populateServerSelect() {
 
 function showLoginInterface(initialFeedback, isError) {
   AppState.isLoggedIn = false;
+  try {
+    if (window.MK21Observability) window.MK21Observability.setScreen('login');
+  } catch (_) {}
 
   const toastBanner = $('mk21-toast-banner');
   if (toastBanner) toastBanner.classList.remove('visible');
@@ -11954,6 +12132,9 @@ function showLoginInterface(initialFeedback, isError) {
 }
 
 function logout() {
+  mk21PlayGeneration++;
+  activeItem = null;
+  AppState.isLoggedIn = false;
   try {
     if (typeof stopCurrentPlayer === 'function') stopCurrentPlayer(true);
   } catch (e) {}
@@ -11963,8 +12144,6 @@ function logout() {
   }
   resetListAndAuthState();
   clearCredentialsFromStorage();
-  activeItem = null;
-  AppState.isLoggedIn = false;
 
   const hud = $('hudLoadingOverlay');
   if (hud) hud.classList.add('hidden');
@@ -12242,7 +12421,8 @@ async function loadInitialCacheAndSyncInBackground() {
     buildCurrentCategories();
     renderCategoriesList();
     selectCategory('ALL');
-    renderItemsList();
+    mk21SuspendAutoPlay = true;
+    try { renderItemsList(); } finally { mk21SuspendAutoPlay = false; }
     updateServerSyncBadge(100, true);
     if (typeof mk21UpdateCatalogMetricsUI === 'function') mk21UpdateCatalogMetricsUI();
     setTimeout(() => { resumeLastChannelIfPossible(); }, 100);
@@ -12273,6 +12453,9 @@ async function loadInitialCacheAndSyncInBackground() {
 
 function unlockHomeInterface(shouldLoad = true) {
   AppState.isLoggedIn = true;
+  try {
+    if (window.MK21Observability) window.MK21Observability.setScreen(String(currentContentType || 'LIVE').toLowerCase());
+  } catch (_) {}
   const login = document.getElementById('login-container');
   if (login) login.style.display = 'none';
 
@@ -12631,21 +12814,19 @@ async function mk21TryAlternativeSource() {
   try {
     const candidates = [];
     const seenUrls = new Set();
+    const activeUrlNorm = String(activeItem.url || '').trim();
     const pushCandidate = (url, origem) => {
       const cleanUrl = String(url || '').trim();
-      if (!cleanUrl || seenUrls.has(cleanUrl)) return;
+      if (!cleanUrl || cleanUrl === activeUrlNorm || seenUrls.has(cleanUrl)) return;
       seenUrls.add(cleanUrl);
       candidates.push({ url: cleanUrl, origem: origem || 'fonte alternativa' });
     };
 
-    // 1) Fontes alternativas já anexadas ao item (ex.: resultado unificado do Omnisearch Fase 2)
+    // 1) Fontes alternativas em outros servidores (prioridade máxima no AutoFonte)
     if (Array.isArray(activeItem.alternateSources)) {
       activeItem.alternateSources.forEach(src => {
         if (src && src.url) pushCandidate(src.url, src.serverName || src.origem || 'outro servidor');
       });
-    }
-    if (sources) {
-      sources.sourceUrls(activeItem).forEach(url => pushCandidate(url, 'mesma lista'));
     }
 
     // 2) Consulta direta em O(1) RAM no IndexedDB de todos os outros servidores sincronizados
@@ -12659,6 +12840,14 @@ async function mk21TryAlternativeSource() {
           });
         }
       } catch (e) {}
+    }
+
+    // 3) Fontes secundárias associadas ao mesmo item/lista apenas como último recurso
+    if (sources) {
+      sources.sourceUrls(activeItem).forEach(url => {
+        const safeHost = CatalogUtils.extractSafeHost(url);
+        pushCandidate(url, 'mesma lista (' + (safeHost || 'principal') + ')');
+      });
     }
 
     const next = candidates.find(c => c.url && !mk21TriedSourceUrls.has(c.url) && !mk21IsRecentlyUnhealthy(c.url)) ||

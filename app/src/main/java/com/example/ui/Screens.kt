@@ -5342,6 +5342,8 @@ fun VideoPlayerUI(
                             meta = mapOf("contentType" to activeItem.contentType, "host" to safeHost)
                         )
                     }
+                } else if (state == Player.STATE_ENDED || state == Player.STATE_IDLE) {
+                    com.example.utils.ObservabilityLogger.cancelTimer("player_buffering")
                 }
             }
 
@@ -5443,6 +5445,7 @@ fun VideoPlayerUI(
                     }
                 )
                 PlaybackSourceFallback.markFailure(currentPlaybackUrlState.value)
+                com.example.utils.ObservabilityLogger.cancelTimer("player_buffering")
                 // Contêiner/codec incompatível e 4xx não mudam com nova tentativa no mesmo endereço:
                 // no diagnóstico cada fonte ainda gastava 3 tentativas (~9 s) antes do fallback.
                 val retryable = PlaybackSourceFallback.isRetryable(error.errorCodeName, httpStatus)

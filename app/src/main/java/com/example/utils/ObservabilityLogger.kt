@@ -167,9 +167,8 @@ object ObservabilityLogger {
     fun setScreen(screen: String) {
         val next = screen.trim().ifBlank { "unknown" }
         val prev = currentScreen
-        if (prev != next) {
-            logEvent("screen_leave", phase = "navigation", screen = prev, meta = mapOf("to" to next))
-        }
+        if (prev == next) return
+        logEvent("screen_leave", phase = "navigation", screen = prev, meta = mapOf("to" to next))
         currentScreen = next
         logEvent("screen_enter", phase = "navigation", screen = next, meta = mapOf("from" to prev))
     }
@@ -294,6 +293,15 @@ object ObservabilityLogger {
     private val currentSessionToken: String
         get() = "\"sessionId\":\"$sessionId\""
 
+    private val currentVersionToken: String
+        get() = "\"version\":\"${BuildConfig.VERSION_NAME}\""
+
+    private fun isCurrentVersionLine(line: String): Boolean {
+        val versionIdx = line.indexOf("\"version\":\"")
+        if (versionIdx == -1) return true
+        return line.contains(currentVersionToken)
+    }
+
     private fun collectJsonlLines(context: Context): LinkedHashSet<String> {
         if (appContext == null) appContext = context.applicationContext ?: context
         flushNow()
@@ -304,13 +312,19 @@ object ObservabilityLogger {
                 if (file.exists() && file.length() > 0L) {
                     file.readLines(Charsets.UTF_8).forEach { line ->
                         val trimmed = line.trim()
-                        if (trimmed.isNotEmpty()) lines.add(LogSanitizer.sanitizeText(trimmed))
+                        if (trimmed.isNotEmpty() && isCurrentVersionLine(trimmed)) {
+                            lines.add(LogSanitizer.sanitizeText(trimmed))
+                        }
                     }
                 }
             }
         } catch (_: Throwable) {}
         synchronized(ringLock) {
-            memoryRing.forEach { lines.add(LogSanitizer.sanitizeText(it)) }
+            memoryRing.forEach { line ->
+                if (isCurrentVersionLine(line)) {
+                    lines.add(LogSanitizer.sanitizeText(line))
+                }
+            }
         }
         return lines
     }

@@ -143,4 +143,24 @@ class ObservabilityLoggerTest {
         assertTrue(afterDisable.contains("\"event\":\"diagnostics_trace_disabled\""))
         assertTrue(afterDisable.contains("\"reason\":\"manual\""))
     }
+
+    @Test
+    fun `setScreen ignores redundant self transitions and exportJsonl drops stale app versions`() {
+        ObservabilityLogger.init(context)
+        ObservabilityLogger.setScreen("home")
+        ObservabilityLogger.setScreen("home")
+        ObservabilityLogger.setScreen("player")
+        ObservabilityLogger.flushNow()
+
+        val logFile = java.io.File(context.filesDir, "observability/mk21_obs.jsonl")
+        logFile.parentFile?.mkdirs()
+        logFile.appendText("""{"schemaVersion":1,"version":"0.0.1-old","event":"stale_event"}""" + "\n")
+
+        val exported = ObservabilityLogger.exportJsonl(context)
+        val lines = exported.lines().filter { it.isNotBlank() }
+        val homeEnters = lines.count { it.contains("\"screen_enter\"") && it.contains("\"screen\":\"home\"") }
+        assertEquals(1, homeEnters)
+        assertFalse(exported.contains("stale_event"))
+    }
 }
+
