@@ -167,6 +167,7 @@ for (const rel of ['apps.json', 'smart-tv/apps.json']) {
   tvHtml = tvHtml.replace(/\?v=\d+\.\d+\.\d+/g, `?v=${nextVersion}`);
   tvHtml = tvHtml.replace(/MK21 PLAY OTT • v\d+\.\d+\.\d+/g, `MK21 PLAY OTT • v${nextVersion}`);
   tvHtml = tvHtml.replace(/anterior a \d+\.\d+\.\d+/g, `anterior a ${nextVersion}`);
+  tvHtml = tvHtml.replace(/cmpVer\(otaVer,\s*'\d+\.\d+\.\d+'\)/g, `cmpVer(otaVer, '${nextVersion}')`);
   tvHtml = tvHtml.replace(/otaVer < '\d+\.\d+\.\d+'/g, `otaVer < '${nextVersion}'`);
   fs.writeFileSync(tvHtmlPath, tvHtml, 'utf8');
 

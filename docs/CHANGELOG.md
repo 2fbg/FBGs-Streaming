@@ -2,6 +2,12 @@
 
 Todas as alterações notáveis deste projeto serão documentadas neste arquivo.
 
+## [3.0.10] - 2026-12-06 — telemetria limpa, proteção de fallback no player e HTTP 429 (Smart TV / Android / Web)
+
+- **Smart TV (player e catálogo):** remoção de flooding no ring buffer durante lotes de playlist (`playlist_batch_committed` apenas em marcos), proteção por geração (`mk21PlayGeneration` / `mk21FallbackHandledGen`) contra fallback espúrio após troca/stop de canal, fechamento limpo do timer `player_buffer` (`mk21CloseBufferingObs`) ao pausar/sair, supressão de reconexão em telas de configuração/guia/login, priorização cross-server no AutoFonte, deduplicação de sync em background (60 s por servidor), debounce no `GoBack`/`popstate` e aborto antecipado em HTTP 429 com mensagem amigável.
+- **Observabilidade (Smart TV / Web / Android):** filtragem de eventos de versões anteriores ao carregar o estado persistido, deduplicação de `setScreen` e `first_interaction_ready`, cancelamento limpo de timers (`cancelTimer`/`hasActiveTimer`) e restrição de hosts de speedtest ao nível `DIAGNOSTICO`.
+- **Android:** deduplicação de `screen_enter` em `ObservabilityLogger`, cancelamento de `player_buffering` no `DisposableEffect` do ExoPlayer e interrupção antecipada de retry em HTTP 429.
+
 ## [3.0.9] - 2026-12-01 — cast: Play mudo no webOS e retry do erro 701 (Android)
 
 O bundle `ses_5d75f3b1761f4ac6` (Xiaomi 22081212UG, Android 15, v3.0.8 / 309) mostrou a TV LG (`192.168.3.18`) **recebendo** o vídeo enquanto o app anunciava falha:
